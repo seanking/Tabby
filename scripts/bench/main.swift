@@ -366,6 +366,49 @@ let icons = Dictionary(uniqueKeysWithValues: pids.map { pid in
         print(String(format: "%@ activate_blocks_ms %.3f  main_cpu_ms %.3f  (%d windows, %@, badge walk %.0f ms)",
                      flow, median(blocked), median(mainCPU), windows.count, quickStyle, badgeMS))
 
+    case "hold_open":
+        // ⌘Tab held past the activation delay (0.4 s default), through the
+        // real controller: prints the median time presenting took (layout +
+        // order front, the `presented`→`shown` milestones) and the main
+        // thread's CPU time from ⌘Tab until the HUD was shown. Args: windows,
+        // style list|thumbnails.
+        let holdStyle = args.count >= 4 ? args[3] : "list"
+        UserDefaults.standard.register(defaults: [SettingsKey.switcherStyle: holdStyle])
+        if let d = ProcessInfo.processInfo.environment["BENCH_DELAY"], let v = Double(d) {
+            UserDefaults.standard.register(defaults: [SettingsKey.activationDelay: v])
+        }
+        benchWindowSource = BenchWindowSource(
+            windows: windows,
+            contentDelay: .milliseconds(5),
+            captureDelay: .milliseconds(5),
+            image: { _ in NSImage(size: NSSize(width: 1, height: 1)) }
+        )
+        func cpuNow() -> UInt64 { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) }
+        func runUntil(_ done: () -> Bool) {
+            let end = Date().addingTimeInterval(5)
+            while !done(), Date() < end { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.001)) }
+        }
+        let controller = SwitcherController()
+        var present: [Double] = [], cpuToShown: [Double] = [], renders: [Double] = []
+        let holdIterations = ProcessInfo.processInfo.environment["BENCH_LONG"] != nil ? 200 : 9
+        for i in 0..<holdIterations {
+            let c0 = cpuNow()
+            benchListBodyCount = 0
+            controller.benchActivate()
+            runUntil { controller.benchIsPresented }
+            let c1 = cpuNow()
+            if i >= 1, let ms = controller.benchPresentMS {
+                present.append(ms)
+                cpuToShown.append(Double(c1 - c0) / 1e6)
+                renders.append(Double(benchListBodyCount))
+            }
+            controller.benchCancel()
+            let end = Date().addingTimeInterval(0.1)
+            while Date() < end { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.001)) }
+        }
+        print(String(format: "%@ present_ms %.3f  main_cpu_to_shown_ms %.3f  list_renders %.0f  (%d windows, %@)",
+                     flow, median(present), median(cpuToShown), median(renders), windows.count, holdStyle))
+
     case "menu_open":
         // Opening the menu-bar item (rebuilt on every open) with the window list.
         let menu = NSMenu()

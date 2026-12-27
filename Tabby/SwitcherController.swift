@@ -80,6 +80,16 @@ final class SwitcherController: ObservableObject {
     /// Whether the HUD is currently on screen (vs. an in-flight quick switch).
     private var isPanelPresented = false
 
+    /// Whether the HUD's views are built at all. Off while idle and during a
+    /// session's first half of the activation delay, so neither a quick switch
+    /// (released before the HUD appears) nor snapshot deliveries landing after
+    /// a session ends lay out an off-screen list or grid; turned on halfway
+    /// through the delay (so a held ⌘Tab still opens already laid out) or when
+    /// the HUD is presented, whichever comes first.
+    @Published private(set) var isHUDContentLoaded = false
+    /// Pending timer that builds the HUD's views halfway through the delay.
+    private var prewarmTask: Task<Void, Never>?
+
     /// Mouse-down monitors installed while the HUD is on screen, so clicking
     /// anywhere outside it (another app's window, or one of our own) dismisses
     /// the switcher. Removed when the presentation ends.
@@ -270,6 +280,24 @@ final class SwitcherController: ObservableObject {
         // delay) should just switch to the next window. Only reveal the list if
         // Cmd is still held once the timer fires.
         schedulePresentation()
+        schedulePrewarm()
+    }
+
+    /// Builds the hidden HUD's views halfway through the activation delay, so
+    /// they're laid out by the time it appears, without paying for it on a
+    /// quick switch that's released before then.
+    private func schedulePrewarm() {
+        prewarmTask?.cancel()
+        prewarmTask = Task { [weak self, delay = activationDelay] in
+            try? await Task.sleep(for: .seconds(delay / 2))
+            guard !Task.isCancelled else { return }
+            self?.loadHUDContent()
+        }
+    }
+
+    private func loadHUDContent() {
+        guard !isHUDContentLoaded else { return }
+        isHUDContentLoaded = true
     }
 
     /// Opens the switcher from outside the Cmd+Tab hotkey flow (the menu bar's
@@ -311,6 +339,9 @@ final class SwitcherController: ObservableObject {
         presentationTask = nil
         guard !isPanelPresented, !windows.isEmpty else { return }
         isPanelPresented = true
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        loadHUDContent()
         // Remember where the pointer is resting as the HUD opens, so the row it
         // happens to land under doesn't become the selection.
         pointerGate.seed(at: NSEvent.mouseLocation)
@@ -722,6 +753,9 @@ final class SwitcherController: ObservableObject {
         filterCursor = 0
         allWindows = []
         isPanelPresented = false
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        if isHUDContentLoaded { isHUDContentLoaded = false }
         pointerGate.reset()
         // Clear the tap's session flags too, so a switch that ends here (rather
         // than via a Return/Esc/Cmd-release keystroke the tap sees) can't leave
@@ -1141,6 +1175,13 @@ extension SwitcherController {
     var benchIsPresented: Bool { isPanelPresented }
     var benchThumbnailCount: Int { thumbnails.count }
     func benchCancel() { cancel() }
+    /// ms between the `presented` and `shown` milestones of this session:
+    /// how long laying out and ordering the HUD front took when it opened.
+    var benchPresentMS: Double? {
+        guard let a = timeline?.offset(.presented), let b = timeline?.offset(.shown) else { return nil }
+        let d = b - a
+        return Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15
+    }
 
     /// Mirrors `commit()`/`endPresentation()` clearing the list.
     func benchEnd() {

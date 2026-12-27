@@ -9,12 +9,21 @@ struct SwitcherRootView: View {
     @AppStorage(SettingsKey.switcherStyle) private var style: SwitcherStyle = .list
 
     var body: some View {
-        switch style {
-        case .list: SwitcherView(controller: controller)
-        case .thumbnails: ThumbnailSwitcherView(controller: controller)
+        // Nothing is built while the HUD is idle or a quick switch is in
+        // flight (see `SwitcherController.isHUDContentLoaded`).
+        if controller.isHUDContentLoaded {
+            switch style {
+            case .list: SwitcherView(controller: controller)
+            case .thumbnails: ThumbnailSwitcherView(controller: controller)
+            }
         }
     }
 }
+
+#if TABBY_BENCH
+/// Bench-only: list-view body evaluations (each measures every title).
+nonisolated(unsafe) var benchListBodyCount = 0
+#endif
 
 struct SwitcherView: View {
     @ObservedObject var controller: SwitcherController
@@ -203,6 +212,9 @@ struct SwitcherView: View {
     /// Measured against the full, unfiltered list so filtering can't change the
     /// HUD's width — narrowing the rows must never resize the panel horizontally.
     private var nameColumnWidth: CGFloat {
+        #if TABBY_BENCH
+        benchListBodyCount += 1
+        #endif
         let font = NSFont.systemFont(ofSize: fontSize)
         let attributes: [NSAttributedString.Key: Any] = [.font: font]
 
