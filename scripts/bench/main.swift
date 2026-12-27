@@ -75,6 +75,19 @@ func solidImage(_ size: CGSize, hue: CGFloat) -> NSImage {
     return image
 }
 
+/// A capture as `WindowManager.thumbnail` returns it: a CGImage at 2x the
+/// capped box, wrapped at the window's own point size.
+func captureLikeImage(_ window: WindowInfo, box: CGSize, hue: CGFloat) -> NSImage {
+    let fit = min(box.width / window.bounds.width, box.height / window.bounds.height, 1)
+    let w = max(Int(window.bounds.width * fit * 2), 1), h = max(Int(window.bounds.height * fit * 2), 1)
+    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
+    ctx.setFillColor(NSColor(hue: hue, saturation: 0.6, brightness: 0.8, alpha: 1).cgColor)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    return NSImage(cgImage: ctx.makeImage()!, size: window.bounds.size)
+}
+
 // MARK: - Timing
 
 @inline(__always) func now() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
@@ -189,6 +202,56 @@ let icons = Dictionary(uniqueKeysWithValues: pids.map { pid in
                 let t1 = now()
                 if round > 0 { samples.append(Double(t1 - t0) / 1e6) }
             }
+        }
+        report(samples)
+
+    case "thumbs_open", "thumbs_open_cold":
+        // One Cmd+Tab session in the Thumbnails style, with every window's
+        // last snapshot seeded from the cache (as `activate()` does). The cold
+        // variant builds a fresh hosting view each time, like the first
+        // switch after launch.
+        let tile = switcherTileSize(scale: SettingsKey.defaultScale, screenSize: screen.size)
+        let thumbs = Dictionary(uniqueKeysWithValues: windows.map { w in
+            (w.id, captureLikeImage(w, box: tile, hue: CGFloat(w.id % 97) / 97))
+        })
+        let cold = flow == "thumbs_open_cold"
+        var controller = SwitcherController()
+        var hosting = makeHost(controller)
+        var samples: [Double] = []
+        for i in 0..<12 {
+            if cold { controller = SwitcherController(); hosting = makeHost(controller) }
+            let t0 = now()
+            controller.benchBegin(windows, icons: icons, thumbnails: thumbs, screen: screen)
+            layoutPass(hosting)
+            hosting.display()
+            let t1 = now()
+            controller.benchEnd()
+            layoutPass(hosting)
+            if i >= 2 { samples.append(Double(t1 - t0) / 1e6) }
+        }
+        report(samples)
+
+    case "thumbs_fill":
+        // Thumbnails HUD open with no snapshots yet; captures arrive one at a
+        // time, each a main-actor update + layout (loadThumbnails' delivery).
+        let tile = switcherTileSize(scale: SettingsKey.defaultScale, screenSize: screen.size)
+        let thumbs = windows.map { w in (w.id, captureLikeImage(w, box: tile, hue: CGFloat(w.id % 97) / 97)) }
+        let controller = SwitcherController()
+        let hosting = makeHost(controller)
+        var samples: [Double] = []
+        for round in 0..<3 {
+            controller.benchBegin(windows, icons: icons, thumbnails: [:], screen: screen)
+            layoutPass(hosting)
+            for (id, image) in thumbs {
+                let t0 = now()
+                controller.benchDeliver(id, image)
+                layoutPass(hosting)
+                hosting.display()
+                let t1 = now()
+                if round > 0 { samples.append(Double(t1 - t0) / 1e6) }
+            }
+            controller.benchEnd()
+            layoutPass(hosting)
         }
         report(samples)
 

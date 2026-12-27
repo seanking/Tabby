@@ -73,3 +73,40 @@ struct NavigationTests {
         #expect(reverse == 0)
     }
 }
+
+/// Covers the per-switch timing record behind the "Performance" log lines.
+@Suite("Switch timeline")
+struct SwitchTimelineTests {
+    @Test func keepsFirstOccurrenceOfAMilestone() {
+        // Given
+        var timeline = SwitchTimeline(style: "thumbnails", windowCount: 3)
+
+        // When
+        timeline.record(.firstThumbnail, at: .milliseconds(120))
+        timeline.record(.firstThumbnail, at: .milliseconds(300))
+
+        // Then
+        #expect(timeline.offset(.firstThumbnail) == .milliseconds(120))
+    }
+
+    @Test func summaryListsReachedMilestonesInPipelineOrder() {
+        // Given
+        var timeline = SwitchTimeline(style: "thumbnails", windowCount: 12)
+
+        // When: recorded out of order, and `visible` never reached
+        timeline.record(.shown, at: .milliseconds(405))
+        timeline.record(.listed, at: .milliseconds(8))
+        timeline.record(.presented, at: .milliseconds(400.4))
+        timeline.record(.thumbnailsDone, at: .milliseconds(610))
+        timeline.captured = 11
+        timeline.requested = 12
+
+        // Then
+        #expect(timeline.summary ==
+            "thumbnails, 12 windows: listed 8ms, presented 400ms, shown 405ms, thumbnailsDone 610ms (11/12 captured)")
+    }
+
+    @Test func summaryWithNoMilestones() {
+        #expect(SwitchTimeline(style: "list", windowCount: 2).summary == "list, 2 windows: no milestones")
+    }
+}

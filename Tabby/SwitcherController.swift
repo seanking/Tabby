@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import OSLog
 import ScreenCaptureKit
 import SwiftUI
 
@@ -94,6 +95,23 @@ final class SwitcherController: ObservableObject {
     /// Fires the dwell preview if the selection is held long enough.
     private var dwellTask: Task<Void, Never>?
 
+    /// Timing milestones of the current session (see `SwitchTimeline`),
+    /// logged under the "Performance" category. Nil while idle.
+    private var timeline: SwitchTimeline?
+    /// When the current session's ⌘Tab was handled; timeline offsets are
+    /// measured from here.
+    private var activatedAt = ContinuousClock.now
+    /// Bumped on every activation so a thumbnail refresh from an earlier
+    /// session can't record milestones into a later session's timeline.
+    private var sessionID = 0
+    /// Whether the running thumbnail refresh was started at activation,
+    /// before the HUD was shown (Thumbnails style), so a quick switch that
+    /// never shows the HUD can cancel it instead of capturing for nothing.
+    private var thumbnailRefreshIsSpeculative = false
+    /// Watches the HUD panel's occlusion state to record when it is
+    /// actually on screen, not just ordered front.
+    private var occlusionObserver: NSObjectProtocol?
+
     /// Decides whether a hover callback reflects a real pointer move. Seeded
     /// when the HUD appears so a panel that opens (or reflows) under a resting
     /// cursor can't hijack the selection.
@@ -173,8 +191,17 @@ final class SwitcherController: ObservableObject {
             await manager.currentShareableContent()
         }
 
+        let start = ContinuousClock.now
+        let activateInterval = thumbnailSignposter.beginInterval("Activate")
+        defer { thumbnailSignposter.endInterval("Activate", activateInterval) }
         let list = windowManager.listWindows()
+        let listedAt = ContinuousClock.now
         guard list.count > 1 else { return }
+
+        sessionID &+= 1
+        activatedAt = start
+        timeline = SwitchTimeline(style: switcherStyle.rawValue, windowCount: list.count)
+        timeline?.record(.listed, at: listedAt - start)
 
         allWindows = list
         filterActive = false
@@ -196,6 +223,17 @@ final class SwitcherController: ObservableObject {
         thumbnails = thumbnailCache
 
         selectedIndex = 1 // land on the next-most-recent window, like the system switcher
+        markTimeline(.snapshot)
+
+        // The thumbnails grid shows every window's snapshot the moment it
+        // appears, so start capturing now, during the activation delay,
+        // instead of only once the HUD is up. A quick switch that never shows
+        // the HUD cancels this (see `endPresentation()`). The list only ever
+        // shows one snapshot, after a dwell, so it keeps capturing on present.
+        if switcherStyle == .thumbnails {
+            loadThumbnails()
+            thumbnailRefreshIsSpeculative = true
+        }
 
         // Don't show the HUD yet: a quick Cmd+Tab (Cmd released before the
         // delay) should just switch to the next window. Only reveal the list if
@@ -245,11 +283,20 @@ final class SwitcherController: ObservableObject {
         // Remember where the pointer is resting as the HUD opens, so the row it
         // happens to land under doesn't become the selection.
         pointerGate.seed(at: NSEvent.mouseLocation)
+        markTimeline(.presented)
+        let presentInterval = thumbnailSignposter.beginInterval("Present")
         showPanel()
+        thumbnailSignposter.endInterval("Present", presentInterval)
+        markTimeline(.shown)
         installClickMonitors()
         // Always capture snapshots so the "P" preview hotkey works even when the
-        // automatic dwell preview is turned off.
-        loadThumbnails()
+        // automatic dwell preview is turned off. A refresh already started at
+        // activation (Thumbnails style) is kept rather than restarted.
+        if thumbnailRefreshIsSpeculative {
+            thumbnailRefreshIsSpeculative = false
+        } else {
+            loadThumbnails()
+        }
         // Start the dwell timer for the initial selection so simply holding Cmd
         // on the default window eventually reveals its preview.
         scheduleDwellPreview()
@@ -620,6 +667,18 @@ final class SwitcherController: ObservableObject {
         presentationTask?.cancel()
         presentationTask = nil
         shareableContentTask = nil
+        // A refresh started at activation for a HUD that never appeared (a
+        // quick switch) is no longer wanted.
+        if thumbnailRefreshIsSpeculative {
+            thumbnailRefreshIsSpeculative = false
+            thumbnailTask?.cancel()
+            thumbnailTask = nil
+        }
+        if let timeline, !isPanelPresented {
+            Self.performanceLog.notice("quick switch: \(timeline.summary, privacy: .public)")
+        }
+        // The timeline itself is kept until the next activation so a refresh
+        // still finishing after the switch can log its thumbnail milestones.
         dwellTask?.cancel()
         dwellTask = nil
         previewWindowID = nil
@@ -673,7 +732,11 @@ final class SwitcherController: ObservableObject {
         thumbnailTask?.cancel()
         let snapshot = windows
         let manager = windowManager
-        let screen = (screenFrame ?? NSScreen.main?.visibleFrame ?? .zero).size
+        // Before the HUD is shown (a refresh started at activation), size for
+        // the display it's about to appear on, as `centerOnActiveScreen` will.
+        let targetFrame = isPanelPresented ? screenFrame : switcherDisplay.screen()?.visibleFrame
+        let screen = (targetFrame ?? screenFrame ?? NSScreen.main?.visibleFrame ?? .zero).size
+        let session = sessionID
         // Cap the capture to the largest size its image could ever be shown
         // at: the grid's tile box for the thumbnails strip, or the dwell
         // preview card's box for the list (only the selected window's image
@@ -704,6 +767,16 @@ final class SwitcherController: ObservableObject {
                 content = await manager.currentShareableContent()
             }
             thumbnailSignposter.emitEvent("ContentReady")
+            await MainActor.run { [weak self] in self?.markTimeline(.contentReady, session: session) }
+            var captured = 0
+            defer {
+                let count = captured
+                if !Task.isCancelled {
+                    Task { @MainActor [weak self] in
+                        self?.finishThumbnailTimeline(captured: count, requested: snapshot.count, session: session)
+                    }
+                }
+            }
             await withTaskGroup(of: (CGWindowID, NSImage?).self) { group in
                 // Keep a few captures in flight at once so a strip full of
                 // tiles fills in quickly, without flooding ScreenCaptureKit.
@@ -721,11 +794,13 @@ final class SwitcherController: ObservableObject {
                     }
                     enqueueNext()
                     guard let image else { continue }
+                    captured += 1
                     if !deliveredFirst {
                         deliveredFirst = true
                         thumbnailSignposter.emitEvent("FirstThumbnail")
                     }
                     await MainActor.run { [weak self] in
+                        self?.markTimeline(.firstThumbnail, session: session)
                         self?.thumbnails[id] = image
                         // Remember this snapshot so the window can still show a
                         // preview later when it's hidden/minimized and can't be
@@ -796,7 +871,50 @@ final class SwitcherController: ObservableObject {
         let panel = SwitcherPanel()
         let hosting = NSHostingController(rootView: SwitcherRootView(controller: self))
         panel.contentViewController = hosting
+        // Record when the HUD is really on screen (WindowServer reports it
+        // visible), which can trail `orderFrontRegardless()` by a frame or more.
+        occlusionObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self, weak panel] _ in
+            MainActor.assumeIsolated {
+                guard let self, let panel, panel.occlusionState.contains(.visible),
+                      self.timeline?.offset(.visible) == nil
+                else { return }
+                self.markTimeline(.visible)
+                if let timeline = self.timeline {
+                    Self.performanceLog.notice("HUD visible: \(timeline.summary, privacy: .public)")
+                }
+            }
+        }
         return panel
+    }
+
+    // MARK: - Metrics
+
+    static let performanceLog = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "Tabby",
+        category: "Performance"
+    )
+
+    /// Records a milestone for the current session (first occurrence wins).
+    /// `session` guards marks coming from a thumbnail refresh, which may
+    /// outlive the session that started it.
+    private func markTimeline(_ mark: SwitchTimeline.Mark, session: Int? = nil) {
+        if let session, session != sessionID { return }
+        timeline?.record(mark, at: ContinuousClock.now - activatedAt)
+    }
+
+    /// Records the end of a thumbnail refresh and logs the full timeline.
+    private func finishThumbnailTimeline(captured: Int, requested: Int, session: Int) {
+        guard session == sessionID, timeline != nil else { return }
+        markTimeline(.thumbnailsDone)
+        timeline?.captured = captured
+        timeline?.requested = requested
+        if let timeline {
+            Self.performanceLog.notice("thumbnails: \(timeline.summary, privacy: .public)")
+        }
     }
 
     private func centerOnActiveScreen(_ panel: SwitcherPanel) {
@@ -823,6 +941,66 @@ final class SwitcherController: ObservableObject {
         // Recompute the native window shadow for the new (rounded) content size,
         // otherwise it can render stale or squared off.
         panel.invalidateShadow()
+    }
+}
+
+/// Milestones of one ⌘Tab session, as offsets from the moment it activated,
+/// so where the time goes before the HUD and its thumbnails appear can be
+/// read straight from the log (`log stream --predicate 'category ==
+/// "Performance"'`) without Instruments. A plain value type so recording and
+/// formatting can be unit-tested.
+struct SwitchTimeline: Equatable, Sendable {
+    enum Mark: String, CaseIterable, Sendable {
+        /// `listWindows()` returned.
+        case listed
+        /// Icons, badges and cached thumbnails were loaded (activation done).
+        case snapshot
+        /// The HUD was asked to appear (activation delay elapsed, or Tab).
+        case presented
+        /// The HUD was laid out and ordered front.
+        case shown
+        /// WindowServer reported the HUD visible on screen.
+        case visible
+        /// ScreenCaptureKit's shareable content was ready to capture from.
+        case contentReady
+        /// The first live thumbnail was delivered to the HUD.
+        case firstThumbnail
+        /// Every window's capture finished (or failed).
+        case thumbnailsDone
+    }
+
+    let style: String
+    let windowCount: Int
+    private(set) var offsets: [Mark: Duration] = [:]
+    var captured: Int?
+    var requested: Int?
+
+    init(style: String, windowCount: Int) {
+        self.style = style
+        self.windowCount = windowCount
+    }
+
+    /// Keeps the first time a milestone is reached; later repeats are ignored.
+    mutating func record(_ mark: Mark, at offset: Duration) {
+        if offsets[mark] == nil { offsets[mark] = offset }
+    }
+
+    func offset(_ mark: Mark) -> Duration? { offsets[mark] }
+
+    /// One log line, e.g. "thumbnails, 12 windows: listed 8ms, snapshot 10ms,
+    /// presented 402ms, …, thumbnailsDone 610ms (11/12 captured)". Milestones
+    /// not reached are left out.
+    var summary: String {
+        let marks = Mark.allCases.compactMap { mark -> String? in
+            guard let offset = offsets[mark] else { return nil }
+            let ms = Double(offset.components.seconds) * 1000 + Double(offset.components.attoseconds) / 1e15
+            return "\(mark.rawValue) \(Int(ms.rounded()))ms"
+        }
+        var line = "\(style), \(windowCount) windows: " + (marks.isEmpty ? "no milestones" : marks.joined(separator: ", "))
+        if let captured, let requested {
+            line += " (\(captured)/\(requested) captured)"
+        }
+        return line
     }
 }
 
@@ -899,6 +1077,11 @@ extension SwitcherController {
     func benchActivateFilter() { filterActive = true }
     func benchType(_ text: String) { insertFilterText(text) }
     func benchBackspace() { deleteFilterCharacter() }
+
+    /// Mirrors one thumbnail delivery from `loadThumbnails()`.
+    func benchDeliver(_ id: CGWindowID, _ image: NSImage) {
+        thumbnails[id] = image
+    }
 
     /// Mirrors `commit()`/`endPresentation()` clearing the list.
     func benchEnd() {
