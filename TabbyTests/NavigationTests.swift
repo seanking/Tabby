@@ -106,6 +106,20 @@ struct SwitchTimelineTests {
             "thumbnails, 12 windows: listed 8ms, presented 400ms, shown 405ms, thumbnailsDone 610ms (11/12 captured)")
     }
 
+    @Test func summaryAppendsFilledAtOpenAndNote() {
+        // Given
+        var timeline = SwitchTimeline(style: "thumbnails", windowCount: 4)
+
+        // When
+        timeline.record(.shown, at: .milliseconds(410))
+        timeline.filledAtShown = 3
+        timeline.note = "capture at activation, 4 concurrent"
+
+        // Then
+        #expect(timeline.summary ==
+            "thumbnails, 4 windows: shown 410ms [3/4 filled at open] {capture at activation, 4 concurrent}")
+    }
+
     @Test func summaryWithNoMilestones() {
         #expect(SwitchTimeline(style: "list", windowCount: 2).summary == "list, 2 windows: no milestones")
     }

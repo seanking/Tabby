@@ -150,6 +150,17 @@ final class SwitcherController: ObservableObject {
         UserDefaults.standard.object(forKey: SettingsKey.uiScale) as? Double ?? SettingsKey.defaultScale
     }
 
+    /// Diagnostics (hidden defaults; see `SettingsKey.debugCaptureOnPresent`).
+    private var captureOnPresentOnly: Bool {
+        UserDefaults.standard.bool(forKey: SettingsKey.debugCaptureOnPresent)
+    }
+
+    /// Captures kept in flight at once (hidden default, clamped to 1...16).
+    private var captureConcurrency: Int {
+        let value = UserDefaults.standard.integer(forKey: SettingsKey.debugCaptureConcurrency)
+        return value > 0 ? min(value, 16) : SettingsKey.defaultCaptureConcurrency
+    }
+
     /// Whether to tick the trackpad as the selection moves (Settings → Feedback).
     private var hapticFeedbackEnabled: Bool {
         UserDefaults.standard.object(forKey: SettingsKey.hapticFeedback) as? Bool ?? SettingsKey.defaultHapticFeedback
@@ -201,6 +212,9 @@ final class SwitcherController: ObservableObject {
         sessionID &+= 1
         activatedAt = start
         timeline = SwitchTimeline(style: switcherStyle.rawValue, windowCount: list.count)
+        if switcherStyle == .thumbnails {
+            timeline?.note = "\(captureOnPresentOnly ? "capture on present" : "capture at activation"), \(captureConcurrency) concurrent"
+        }
         timeline?.record(.listed, at: listedAt - start)
 
         allWindows = list
@@ -230,7 +244,7 @@ final class SwitcherController: ObservableObject {
         // instead of only once the HUD is up. A quick switch that never shows
         // the HUD cancels this (see `endPresentation()`). The list only ever
         // shows one snapshot, after a dwell, so it keeps capturing on present.
-        if switcherStyle == .thumbnails {
+        if switcherStyle == .thumbnails, !captureOnPresentOnly {
             loadThumbnails()
             thumbnailRefreshIsSpeculative = true
         }
@@ -288,6 +302,9 @@ final class SwitcherController: ObservableObject {
         showPanel()
         thumbnailSignposter.endInterval("Present", presentInterval)
         markTimeline(.shown)
+        if timeline?.filledAtShown == nil {
+            timeline?.filledAtShown = windows.filter { thumbnails[$0.id] != nil }.count
+        }
         installClickMonitors()
         // Always capture snapshots so the "P" preview hotkey works even when the
         // automatic dwell preview is turned off. A refresh already started at
@@ -737,6 +754,7 @@ final class SwitcherController: ObservableObject {
         let targetFrame = isPanelPresented ? screenFrame : switcherDisplay.screen()?.visibleFrame
         let screen = (targetFrame ?? screenFrame ?? NSScreen.main?.visibleFrame ?? .zero).size
         let session = sessionID
+        let concurrency = captureConcurrency
         // Cap the capture to the largest size its image could ever be shown
         // at: the grid's tile box for the thumbnails strip, or the dwell
         // preview card's box for the list (only the selected window's image
@@ -785,7 +803,7 @@ final class SwitcherController: ObservableObject {
                     guard let window = pending.next() else { return }
                     group.addTask { (window.id, await manager.thumbnail(for: window, in: content, maxSize: maxSize)) }
                 }
-                for _ in 0..<4 { enqueueNext() }
+                for _ in 0..<concurrency { enqueueNext() }
 
                 while let (id, image) = await group.next() {
                     if Task.isCancelled {
@@ -976,6 +994,11 @@ struct SwitchTimeline: Equatable, Sendable {
     private(set) var offsets: [Mark: Duration] = [:]
     var captured: Int?
     var requested: Int?
+    /// Windows that already had a snapshot (cached or freshly captured) at
+    /// the moment the HUD was shown: what the user sees on open.
+    var filledAtShown: Int?
+    /// Free-form context for the log line (e.g. the capture mode).
+    var note: String?
 
     init(style: String, windowCount: Int) {
         self.style = style
@@ -1001,6 +1024,12 @@ struct SwitchTimeline: Equatable, Sendable {
         var line = "\(style), \(windowCount) windows: " + (marks.isEmpty ? "no milestones" : marks.joined(separator: ", "))
         if let captured, let requested {
             line += " (\(captured)/\(requested) captured)"
+        }
+        if let filledAtShown {
+            line += " [\(filledAtShown)/\(windowCount) filled at open]"
+        }
+        if let note {
+            line += " {\(note)}"
         }
         return line
     }

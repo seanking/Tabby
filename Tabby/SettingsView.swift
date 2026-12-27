@@ -20,6 +20,14 @@ enum SettingsKey {
     static let alwaysShowFilter = "alwaysShowFilter"
     static let switcherDisplay = "switcherDisplay"
     static let switcherStyle = "switcherStyle"
+    /// Diagnostics only, not shown in Settings (set with `defaults write`, see
+    /// `scripts/thumbs-latency.sh`): start Thumbnails-style captures when the
+    /// HUD appears, as before 153c8cd, so the two timings can be compared on a
+    /// real machine from the same build.
+    static let debugCaptureOnPresent = "debugThumbnailsCaptureOnPresent"
+    /// Diagnostics only: how many window captures run at once (default 4).
+    static let debugCaptureConcurrency = "debugThumbnailCaptureConcurrency"
+    static let defaultCaptureConcurrency = 4
 
     /// Whether the switcher's filter bar is always shown, rather than only after
     /// Cmd+F. Shared so the settings UI and the switcher agree when unset.
