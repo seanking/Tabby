@@ -188,6 +188,38 @@ Lines look like `HUD visible: thumbnails, 24 windows: listed 9ms, snapshot
 firstThumbnail 95ms`. With this change, `firstThumbnail` should land
 *before* `presented`.
 
-**Not measured here.** This environment has no Accessibility or Screen
-Recording grant, so the real capture latency couldn't be benchmarked. The
-timeline logs exist to measure it on a real machine.
+**Measured (7f297e8).** The new `thumbs_session` harness flow runs the
+controller's real activate → activation delay (0.4 s default) → present →
+capture path. The window list and ScreenCaptureKit are swapped for bench-only
+stand-ins with fixed latencies, and each session starts with an empty
+thumbnail cache (like the first switch after launch, or newly opened windows).
+The panel is laid out but never put on screen. "Before" is the
+`SwitcherController.swift` from 82303c7, built with the same harness hooks
+and everything else identical.
+
+| windows / enumeration ms / capture ms | Before: tiles filled when HUD appears | Before: placeholder time after HUD appears | After: tiles filled | After: placeholder time |
+| --- | --- | --- | --- | --- |
+| 20 / 80 / 30 | 0/20 | 157 ms | **20/20** | **0 ms** |
+| 40 / 80 / 30 | 0/40 | 308 ms | **40/40** | **0 ms** |
+| 40 / 300 / 30 | 0/40 | 306 ms | 12/40 | 193 ms |
+| 40 / 80 / 60 | 0/40 | 617 ms | 20/40 | 252 ms |
+| 100 / 80 / 30 | 0/100 | 771 ms | 40/100 | 444 ms |
+| 150 / 300 / 60 | 0/150 | 2294 ms | 4/150 | 2178 ms |
+
+Repeatability at 40/80/30, 10 process runs each: before was 307.0–311.9 ms of
+placeholders after the HUD appeared, after was 0.0 ms in every run.
+
+**Caveats.**
+- The latencies are assumptions. This environment has no Accessibility or
+  Screen Recording grant, so real ScreenCaptureKit timings couldn't be taken.
+  The `Performance` log lines report the real values on a real machine.
+- The fix gains at most the activation delay. With many windows or slow
+  captures (the last rows of the table), the 4-at-a-time capture limit
+  dominates and the grid still fills after the HUD appears. Raising that limit
+  is the obvious next step. It wasn't done here because the harness's
+  simulated captures parallelize perfectly, so it would show a gain no matter
+  how the real ScreenCaptureKit behaves. Compare `thumbnailsDone` against the
+  window count in the logs first.
+- The five original benchmark flows were unaffected (3-run check at
+  7f297e8: 35.9 / 5.8 / 3.9 / 1.8 / 0.66 ms, under a system load average
+  of about 40 from unrelated processes). Tests: 146/146 pass.
