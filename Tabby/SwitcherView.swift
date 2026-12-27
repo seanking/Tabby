@@ -48,9 +48,12 @@ struct SwitcherView: View {
     /// The window list itself: the filter field (always, or only while active,
     /// per the "Always show filter" setting) above a scrolling column of rows.
     private var listColumn: some View {
-        VStack(spacing: 0) {
+        // Measured once per render and shared by every row: it walks the whole
+        // list's labels, so evaluating it per row made each render O(n²).
+        let nameWidth = nameColumnWidth
+        return VStack(spacing: 0) {
             if alwaysShowFilter || controller.filterActive {
-                SwitcherFilterBar(controller: controller, width: rowContentWidth)
+                SwitcherFilterBar(controller: controller, width: rowContentWidth(nameWidth: nameWidth))
             }
             ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
@@ -62,7 +65,7 @@ struct SwitcherView: View {
                             badge: controller.badges[window.pid],
                             isSelected: index == controller.selectedIndex,
                             iconSize: iconSize,
-                            nameWidth: nameColumnWidth
+                            nameWidth: nameWidth
                         )
                         // Point the selection at whatever row the cursor is
                         // over, and commit to it on click. Continuous hover
@@ -191,8 +194,8 @@ struct SwitcherView: View {
 
     /// Width of a row's content (icon + gap + name column + row padding). The
     /// filter field is sized to this so it lines up with the rows.
-    private var rowContentWidth: CGFloat {
-        iconSize + 8 + nameColumnWidth + 16
+    private func rowContentWidth(nameWidth: CGFloat) -> CGFloat {
+        iconSize + 8 + nameWidth + 16
     }
 
     /// Width of the name column, sized to the longest label so nothing is
