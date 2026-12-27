@@ -867,3 +867,47 @@ struct PointerGate {
         return true
     }
 }
+
+#if TABBY_BENCH
+/// Benchmark-only entry points (compiled only into `scripts/bench.sh`'s
+/// harness via `-D TABBY_BENCH`, never into the app). They drive the same
+/// state changes a real session makes — activation snapshot, selection
+/// moves, filter typing — with generated windows instead of the live
+/// window list, so no real windows, apps or permissions are involved.
+extension SwitcherController {
+    /// Mirrors `activate()`'s state setup with a generated window list.
+    func benchBegin(_ list: [WindowInfo], icons: [pid_t: NSImage], thumbnails: [CGWindowID: NSImage], screen: CGRect) {
+        screenFrame = screen
+        allWindows = list
+        filterActive = false
+        filterText = ""
+        filterCursor = 0
+        windows = list
+        self.icons = icons
+        badges = [:]
+        self.thumbnails = thumbnails
+        selectedIndex = 1
+    }
+
+    /// The selection change `advance(reverse:)` makes on each Tab/arrow.
+    func benchAdvance() {
+        autoScrollOnSelect = true
+        selectedIndex = Self.nextIndex(from: selectedIndex, reverse: false, count: windows.count)
+    }
+
+    /// ⌘F followed by typed characters / Delete, through the real filter path.
+    func benchActivateFilter() { filterActive = true }
+    func benchType(_ text: String) { insertFilterText(text) }
+    func benchBackspace() { deleteFilterCharacter() }
+
+    /// Mirrors `commit()`/`endPresentation()` clearing the list.
+    func benchEnd() {
+        windows = []
+        allWindows = []
+        thumbnails = [:]
+        filterActive = false
+        filterText = ""
+        filterCursor = 0
+    }
+}
+#endif
