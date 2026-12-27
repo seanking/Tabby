@@ -156,3 +156,38 @@ Decisions logged:
   into the harness, never into the app.
 - The benchmark uses 150 windows instead of 300 so that 10 runs of the
   quadratic baseline finish in about 5 minutes.
+
+## Follow-up: slow Thumbnails-style open (153c8cd)
+
+**Finding.** Rendering is not the slow part. The harness's new flows put a
+Thumbnails-style open at about 34 ms for 150 windows (warm and cold) and about
+2.6 ms of main-thread work per delivered capture. The thumbnails grid shows
+every window's snapshot as soon as it opens, but captures only started
+*after* the HUD was presented, which is after the 0.4 s activation delay. So
+the grid opened on placeholder icons and filled in 4 captures at a time. How
+long that takes depends on the ScreenCaptureKit enumeration and the number of
+windows, which is why it was only slow *sometimes*.
+
+**Fix.** In the Thumbnails style, the capture refresh now starts at ⌘Tab
+(`activate()`) and overlaps the activation delay. Presenting the HUD keeps
+that refresh instead of restarting it, and a quick switch that never shows
+the HUD cancels it. The list style is unchanged.
+
+**Metrics.** Each switch now logs a timeline of offsets from activation:
+listed, snapshot, presented, shown, visible, contentReady, firstThumbnail and
+thumbnailsDone, plus captured/requested counts. `Activate` and `Present`
+signpost intervals sit alongside the existing thumbnail signposts. To read
+the log:
+
+```
+log stream --level info --predicate 'subsystem BEGINSWITH "dev.seanking.Tabby" AND category == "Performance"'
+```
+
+Lines look like `HUD visible: thumbnails, 24 windows: listed 9ms, snapshot
+12ms, presented 403ms, shown 410ms, visible 425ms, contentReady 60ms,
+firstThumbnail 95ms`. With this change, `firstThumbnail` should land
+*before* `presented`.
+
+**Not measured here.** This environment has no Accessibility or Screen
+Recording grant, so the real capture latency couldn't be benchmarked. The
+timeline logs exist to measure it on a real machine.
