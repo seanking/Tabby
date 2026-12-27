@@ -270,15 +270,17 @@ func dockMenuGroups(for windows: [WindowInfo]) -> [DockMenuGroup] {
     return windowsByPID
         .compactMap { pid, appWindows -> DockMenuGroup? in
             guard let first = appWindows.first else { return nil }
-            let sorted = appWindows.sorted { lhs, rhs in
-                let lhsName = switcherDisplayName(for: lhs, showAppName: false)
-                let rhsName = switcherDisplayName(for: rhs, showAppName: false)
-                switch lhsName.localizedStandardCompare(rhsName) {
-                case .orderedAscending: return true
-                case .orderedDescending: return false
-                case .orderedSame: return lhs.id < rhs.id
+            // Derive each label once up front rather than twice per comparison.
+            let sorted = appWindows
+                .map { (window: $0, name: switcherDisplayName(for: $0, showAppName: false)) }
+                .sorted { lhs, rhs in
+                    switch lhs.name.localizedStandardCompare(rhs.name) {
+                    case .orderedAscending: return true
+                    case .orderedDescending: return false
+                    case .orderedSame: return lhs.window.id < rhs.window.id
+                    }
                 }
-            }
+                .map(\.window)
             return DockMenuGroup(pid: pid, appName: first.ownerName, windows: sorted)
         }
         .sorted { lhs, rhs in
