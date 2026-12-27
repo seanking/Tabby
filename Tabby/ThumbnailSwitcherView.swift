@@ -157,6 +157,9 @@ struct ThumbnailSwitcherView: View {
             boxSize: layout.boxSize,
             titleHeight: titleHeight
         )
+        // Skip re-rendering tiles whose inputs didn't change: a selection move
+        // only changes two tiles, but would otherwise re-run every tile's body.
+        .equatable()
         // Same pointer behavior as the list's rows: hover selects (once the
         // pointer really moves), click commits.
         .contentShape(Rectangle())
@@ -208,7 +211,7 @@ struct ThumbnailSwitcherView: View {
 /// One window in the grid: its snapshot fitted into the tile's box, the app
 /// icon (with any notification badge) on the snapshot's lower-trailing corner,
 /// and the window's title underneath.
-private struct WindowTile: View {
+private struct WindowTile: View, Equatable {
     let window: WindowInfo
     let thumbnail: NSImage?
     let icon: NSImage?
@@ -232,6 +235,25 @@ private struct WindowTile: View {
     /// Hidden apps are shown grayed out, as in the list.
     private var isDimmed: Bool {
         window.isHidden
+    }
+
+    /// Compares every input the body reads. `WindowInfo`'s own `==` only
+    /// compares ids, so its displayed fields are compared explicitly, and the
+    /// images by identity (a new capture is a new image). The `@AppStorage`
+    /// settings still invalidate the tile on their own when they change.
+    nonisolated static func == (lhs: WindowTile, rhs: WindowTile) -> Bool {
+        lhs.window.id == rhs.window.id &&
+        lhs.window.ownerName == rhs.window.ownerName &&
+        lhs.window.title == rhs.window.title &&
+        lhs.window.isHidden == rhs.window.isHidden &&
+        lhs.window.isMinimized == rhs.window.isMinimized &&
+        lhs.window.bounds == rhs.window.bounds &&
+        lhs.thumbnail === rhs.thumbnail &&
+        lhs.icon === rhs.icon &&
+        lhs.badge == rhs.badge &&
+        lhs.isSelected == rhs.isSelected &&
+        lhs.boxSize == rhs.boxSize &&
+        lhs.titleHeight == rhs.titleHeight
     }
 
     var body: some View {
