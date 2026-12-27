@@ -79,11 +79,20 @@ final class WindowManager: Sendable {
             ($0, axWindowsByID(for: $0, timeout: Self.listingAXTimeout))
         })
 
-        let visibleAndHidden = standardWindows(visibleAndHidden0, axByPID: axByPID)
+        // Each window's subrole, title and minimized state, fetched in one
+        // Accessibility round-trip per window (on first use) and shared by
+        // both passes, instead of one call per attribute per pass.
+        let attributes = AXWindowAttributeCache()
+
+        let visibleAndHidden = standardWindows(visibleAndHidden0, axByPID: axByPID, attributes: attributes)
 
         // Minimized windows aren't reliably present in the CoreGraphics list, so
         // gather them from the Accessibility tree and append them (grayed out).
-        let minimized = minimizedWindows(excluding: Set(visibleAndHidden.map(\.id)), axByPID: axByPID)
+        let minimized = minimizedWindows(
+            excluding: Set(visibleAndHidden.map(\.id)),
+            axByPID: axByPID,
+            attributes: attributes
+        )
 
         return visibleAndHidden + minimized
     }
@@ -93,7 +102,8 @@ final class WindowManager: Sendable {
     /// list minimized windows. Skips ids already present in the CG-based list.
     private func minimizedWindows(
         excluding existingIDs: Set<CGWindowID>,
-        axByPID: [pid_t: [CGWindowID: AXUIElement]]
+        axByPID: [pid_t: [CGWindowID: AXUIElement]],
+        attributes: AXWindowAttributeCache
     ) -> [WindowInfo] {
         var result: [WindowInfo] = []
 
@@ -107,15 +117,15 @@ final class WindowManager: Sendable {
                 // hidden apps have), so that check would wrongly drop every
                 // minimized window. AXMinimized is a sufficient signal on its own —
                 // only real windows minimize to the Dock.
-                guard !existingIDs.contains(windowID),
-                      axBool(axWindow, kAXMinimizedAttribute as String)
-                else { continue }
+                guard !existingIDs.contains(windowID) else { continue }
+                let windowAttributes = attributes.attributes(of: axWindow, id: windowID)
+                guard windowAttributes.isMinimized else { continue }
 
                 result.append(WindowInfo(
                     id: windowID,
                     pid: pid,
                     ownerName: app.localizedName ?? "",
-                    title: axString(axWindow, kAXTitleAttribute as String) ?? "",
+                    title: windowAttributes.title ?? "",
                     bounds: .zero,
                     isHidden: app.isHidden,
                     isMinimized: true
@@ -165,7 +175,11 @@ final class WindowManager: Sendable {
     /// (`AXStandardWindow`) in the app's AX tree. If an app exposes no AX windows
     /// at all (can't verify), its windows are kept as-is. `axByPID` is the
     /// shared per-pid AX window map `listWindows()` already built.
-    private func standardWindows(_ windows: [WindowInfo], axByPID: [pid_t: [CGWindowID: AXUIElement]]) -> [WindowInfo] {
+    private func standardWindows(
+        _ windows: [WindowInfo],
+        axByPID: [pid_t: [CGWindowID: AXUIElement]],
+        attributes: AXWindowAttributeCache
+    ) -> [WindowInfo] {
         return windows.compactMap { window -> WindowInfo? in
             let axWindows = axByPID[window.pid] ?? [:]
 
@@ -177,8 +191,9 @@ final class WindowManager: Sendable {
             // frame). Windows with no AX element are helper/panel surfaces.
             guard let axWindow = axWindows[window.id] else { return nil }
 
-            let subrole = axString(axWindow, kAXSubroleAttribute as String)
-            let axTitle = axString(axWindow, kAXTitleAttribute as String) ?? ""
+            let windowAttributes = attributes.attributes(of: axWindow, id: window.id)
+            let subrole = windowAttributes.subrole
+            let axTitle = windowAttributes.title ?? ""
             let effectiveTitle = window.title.isEmpty ? axTitle : window.title
 
             if window.isHidden {
@@ -192,8 +207,9 @@ final class WindowManager: Sendable {
                 if subrole != (kAXStandardWindowSubrole as String), effectiveTitle.isEmpty {
                     return nil
                 }
-            } else if !isStandardWindow(axWindow) {
-                // Visible app: require a standard window to drop helper/panels.
+            } else if let subrole, subrole != (kAXStandardWindowSubrole as String) {
+                // Visible app: require a standard window to drop helper/panels
+                // (but with no subrole info at all, don't over-filter).
                 return nil
             }
 
@@ -248,11 +264,6 @@ final class WindowManager: Sendable {
     /// a window keep the default, so a slow app can still be switched to.
     static let listingAXTimeout: Float = 0.5
 
-    private func isStandardWindow(_ axWindow: AXUIElement) -> Bool {
-        // Missing subrole info: don't over-filter.
-        guard let subrole = axString(axWindow, kAXSubroleAttribute as String) else { return true }
-        return subrole == (kAXStandardWindowSubrole as String)
-    }
 
     func icon(for pid: pid_t) -> NSImage? {
         #if TABBY_BENCH
@@ -332,14 +343,6 @@ final class WindowManager: Sendable {
             return nil
         }
         return ref as? String
-    }
-
-    private func axBool(_ element: AXUIElement, _ attribute: String) -> Bool {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success else {
-            return false
-        }
-        return (ref as? Bool) ?? false
     }
 
     /// Enumerates ScreenCaptureKit's current shareable content once, so a
@@ -440,6 +443,62 @@ final class WindowManager: Sendable {
         AXUIElementSetAttributeValue(axWindow, kAXFocusedAttribute as CFString, kCFBooleanTrue)
 
         app?.activate()
+    }
+}
+
+/// The Accessibility attributes `listWindows()` reads from each window.
+struct AXWindowAttributes: Equatable {
+    var subrole: String?
+    var title: String?
+    var isMinimized: Bool
+
+    /// The attributes requested, in order, from
+    /// `AXUIElementCopyMultipleAttributeValues`.
+    static let names = [
+        kAXSubroleAttribute as String,
+        kAXTitleAttribute as String,
+        kAXMinimizedAttribute as String,
+    ]
+
+    /// Parses that call's result. An attribute the window doesn't have comes
+    /// back as an `AXValue` wrapping an error, which (like a failed single
+    /// read) means nil / false. Pure so it can be unit-tested.
+    init(values: [AnyObject]) {
+        func value(_ index: Int) -> AnyObject? { index < values.count ? values[index] : nil }
+        subrole = value(0) as? String
+        title = value(1) as? String
+        isMinimized = (value(2) as? Bool) ?? false
+    }
+
+    init(subrole: String?, title: String?, isMinimized: Bool) {
+        self.subrole = subrole
+        self.title = title
+        self.isMinimized = isMinimized
+    }
+}
+
+/// Memoizes each window's `AXWindowAttributes` for one `listWindows()` pass,
+/// so each window costs at most one Accessibility round-trip, fetched only
+/// for windows a pass actually inspects.
+final class AXWindowAttributeCache {
+    private var cache: [CGWindowID: AXWindowAttributes] = [:]
+
+    func attributes(of element: AXUIElement, id: CGWindowID) -> AXWindowAttributes {
+        if let cached = cache[id] { return cached }
+        var values: CFArray?
+        let fetched: AXWindowAttributes
+        if AXUIElementCopyMultipleAttributeValues(
+            element,
+            AXWindowAttributes.names as CFArray,
+            AXCopyMultipleAttributeOptions(rawValue: 0),
+            &values
+        ) == .success, let array = values as? [AnyObject] {
+            fetched = AXWindowAttributes(values: array)
+        } else {
+            fetched = AXWindowAttributes(subrole: nil, title: nil, isMinimized: false)
+        }
+        cache[id] = fetched
+        return fetched
     }
 }
 

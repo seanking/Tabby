@@ -1,4 +1,6 @@
+import ApplicationServices
 import CoreGraphics
+import Foundation
 import Testing
 @testable import Tabby
 
@@ -48,5 +50,37 @@ struct WindowInfoTests {
         // Then
         #expect(hidden == false)
         #expect(minimized == false)
+    }
+}
+
+/// Covers parsing the batched Accessibility read behind `listWindows()`.
+@Suite("AX window attributes")
+struct AXWindowAttributesTests {
+    private func axError() -> AnyObject {
+        var error = AXError.attributeUnsupported
+        return AXValueCreate(.axError, &error)!
+    }
+
+    @Test func parsesAllThreeAttributes() {
+        let values: [AnyObject] = ["AXStandardWindow" as NSString, "Inbox" as NSString, kCFBooleanTrue]
+
+        #expect(AXWindowAttributes(values: values) ==
+            AXWindowAttributes(subrole: "AXStandardWindow", title: "Inbox", isMinimized: true))
+    }
+
+    @Test func missingAttributesBecomeNilOrFalse() {
+        let values: [AnyObject] = [axError(), axError(), axError()]
+
+        #expect(AXWindowAttributes(values: values) ==
+            AXWindowAttributes(subrole: nil, title: nil, isMinimized: false))
+    }
+
+    @Test func aShortResultIsTreatedAsMissing() {
+        #expect(AXWindowAttributes(values: ["AXDialog" as NSString]) ==
+            AXWindowAttributes(subrole: "AXDialog", title: nil, isMinimized: false))
+    }
+
+    @Test func requestsSubroleTitleAndMinimizedInThatOrder() {
+        #expect(AXWindowAttributes.names == ["AXSubrole", "AXTitle", "AXMinimized"])
     }
 }
