@@ -5,6 +5,42 @@ import Testing
 /// Covers `switcherTileSize`, the box each snapshot is fitted into in the
 /// thumbnails style: it follows the Appearance "Size" scale and stays a
 /// reasonable share of the display.
+/// Covers `switcherThumbnailGrid`, the layout shared by the Thumbnails view
+/// and the capture sizing.
+@Suite("Thumbnail grid for a window count")
+struct SwitcherThumbnailGridTests {
+    private let screen = CGSize(width: 1512, height: 945)
+
+    @Test func aFewWindowsKeepTheFullSizeBox() {
+        let grid = switcherThumbnailGrid(windowCount: 4, scale: 1.0, screenSize: screen)
+
+        #expect(grid.boxSize == switcherTileSize(scale: 1.0, screenSize: screen))
+    }
+
+    @Test func manyWindowsShrinkTheBoxCapturesAreSizedTo() {
+        let full = switcherTileSize(scale: 1.0, screenSize: screen)
+        let grid = switcherThumbnailGrid(windowCount: 150, scale: 1.0, screenSize: screen)
+
+        #expect(grid.boxSize.width < full.width)
+        #expect(grid.boxSize.height < full.height)
+    }
+
+    @Test func matchesTheUnderlyingLayoutForTheSameInputs() {
+        let m = ThumbnailTileMetrics.self
+        let expected = thumbnailGridLayout(
+            tileCount: 60,
+            boxSize: switcherTileSize(scale: 1.25, screenSize: screen),
+            titleHeight: (CGFloat(SettingsKey.baseFontSize * 1.25) * 1.35).rounded(.up),
+            availableSize: CGSize(
+                width: screen.width * m.maxWidthFraction,
+                height: screen.height * m.maxHeightFraction - m.filterBarReserve
+            )
+        )
+
+        #expect(switcherThumbnailGrid(windowCount: 60, scale: 1.25, screenSize: screen) == expected)
+    }
+}
+
 @Suite("Thumbnail tile size")
 struct ThumbnailTileSizeTests {
     private let screen = CGSize(width: 1440, height: 900)

@@ -107,6 +107,26 @@ func thumbnailGridLayout(
     }
 }
 
+/// The grid the Thumbnails HUD lays out for `windowCount` windows at the
+/// Appearance "Size" `scale` on a display whose visible area is `screenSize`.
+/// Shared by the view (which draws it) and the controller (which sizes each
+/// window capture to the box a tile is really drawn in — with many windows
+/// the box shrinks well below the "Size" box, and capturing at the unshrunk
+/// size would composite and cache pixels nothing ever shows).
+func switcherThumbnailGrid(windowCount: Int, scale: Double, screenSize: CGSize) -> ThumbnailGridLayout {
+    let m = ThumbnailTileMetrics.self
+    let fontSize = CGFloat(SettingsKey.baseFontSize * scale)
+    return thumbnailGridLayout(
+        tileCount: windowCount,
+        boxSize: switcherTileSize(scale: scale, screenSize: screenSize),
+        titleHeight: (fontSize * 1.35).rounded(.up),
+        availableSize: CGSize(
+            width: screenSize.width * m.maxWidthFraction,
+            height: screenSize.height * m.maxHeightFraction - m.filterBarReserve
+        )
+    )
+}
+
 /// The "Thumbnails" switcher style: a grid of window snapshots that wraps
 /// onto as many centered rows as it needs, each with its title underneath and the
 /// app's icon (plus any notification badge) pinned to the snapshot's lower
@@ -194,17 +214,8 @@ struct ThumbnailSwitcherView: View {
     /// Laid out for the full, unfiltered list so filtering can't change the
     /// columns, the tile size, or the HUD's width — it only drops rows.
     private var gridLayout: ThumbnailGridLayout {
-        let m = ThumbnailTileMetrics.self
         let screen = displayFrame?.size ?? CGSize(width: 1200, height: 900)
-        return thumbnailGridLayout(
-            tileCount: controller.allWindows.count,
-            boxSize: switcherTileSize(scale: scale, screenSize: screen),
-            titleHeight: titleHeight,
-            availableSize: CGSize(
-                width: screen.width * m.maxWidthFraction,
-                height: screen.height * m.maxHeightFraction - m.filterBarReserve
-            )
-        )
+        return switcherThumbnailGrid(windowCount: controller.allWindows.count, scale: scale, screenSize: screen)
     }
 }
 

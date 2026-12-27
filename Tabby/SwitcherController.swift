@@ -762,8 +762,10 @@ final class SwitcherController: ObservableObject {
         // native resolution regardless — as this used to for the list — composites
         // and allocates a bitmap far bigger than anything on screen uses, for
         // every window in the list, not just the one that gets previewed.
+        // For the grid that's the box tiles are actually drawn in, which shrinks
+        // below the "Size" box once many windows have to fit on screen.
         let maxSize: CGSize = switcherStyle == .thumbnails
-            ? switcherTileSize(scale: uiScale, screenSize: screen)
+            ? switcherThumbnailGrid(windowCount: allWindows.count, scale: uiScale, screenSize: screen).boxSize
             : switcherPreviewSize(scale: previewScale, screenSize: screen)
         // Use the enumeration `activate()` already started; fall back to a
         // fresh one if there isn't one (e.g. a second refresh).
