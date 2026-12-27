@@ -302,6 +302,24 @@ let icons = Dictionary(uniqueKeysWithValues: pids.map { pid in
         print(String(format: "%@ filled_at_open %.0f/%d  shown_to_full_ms %.1f  cmdtab_to_full_ms %.1f",
                      flow, median(filledAtOpen), windows.count, median(afterOpen), median(total)))
 
+    case "list_windows_real":
+        // Times the real WindowManager.listWindows() against this machine's
+        // window server. Prints only timings and counts, never window data.
+        // Without Accessibility access the per-app AX queries fail at once, so
+        // this isolates the CoreGraphics / NSWorkspace part of the listing.
+        let manager = WindowManager()
+        var samples: [Double] = []
+        var count = 0
+        let iterations = ProcessInfo.processInfo.environment["BENCH_LONG"] != nil ? 3000 : 53
+        for i in 0..<iterations {
+            let t0 = now()
+            count = manager.listWindows().count
+            let t1 = now()
+            if i >= 3 { samples.append(Double(t1 - t0) / 1e6) }
+        }
+        let hiddenApps = NSWorkspace.shared.runningApplications.filter(\.isHidden).count
+        print(String(format: "%@ %.4f %d  (windows listed %d, hidden apps %d)", flow, median(samples), samples.count, count, hiddenApps))
+
     case "menu_open":
         // Opening the menu-bar item (rebuilt on every open) with the window list.
         let menu = NSMenu()

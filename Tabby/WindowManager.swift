@@ -53,7 +53,10 @@ final class WindowManager: Sendable {
                 .map(\.processIdentifier)
         )
 
-        let hidden = copyWindows(options: [.excludeDesktopElements])
+        // The full list (every window on every space, ~10x the on-screen one)
+        // is only needed to find hidden apps' windows, so skip it when no app
+        // is hidden — the common case.
+        let hidden = (hiddenPIDs.isEmpty ? [] : copyWindows(options: [.excludeDesktopElements]))
             .filter { hiddenPIDs.contains($0.pid) && !visibleIDs.contains($0.id) }
             .map { window -> WindowInfo in
                 var window = window
