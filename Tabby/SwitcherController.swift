@@ -1157,6 +1157,8 @@ extension SwitcherController {
         badges = [:]
         self.thumbnails = thumbnails
         selectedIndex = 1
+        // These flows measure a HUD that's on screen.
+        isHUDContentLoaded = true
     }
 
     /// The selection change `advance(reverse:)` makes on each Tab/arrow.
@@ -1192,6 +1194,7 @@ extension SwitcherController {
 
     /// Mirrors `commit()`/`endPresentation()` clearing the list.
     func benchEnd() {
+        isHUDContentLoaded = false
         windows = []
         allWindows = []
         thumbnails = [:]

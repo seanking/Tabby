@@ -223,3 +223,38 @@ placeholders after the HUD appeared, after was 0.0 ms in every run.
 - The five original benchmark flows were unaffected (3-run check at
   7f297e8: 35.9 / 5.8 / 3.9 / 1.8 / 0.66 ms, under a system load average
   of about 40 from unrelated processes). Tests: 146/146 pass.
+
+## Round 2 (branch `perf/round2`, after v1.7)
+
+Items 1, 3, 4, 5 and 6 from the follow-up review. Each has its own commit with
+its numbers. The harness flows are in `scripts/bench/main.swift` and run
+directly: `build/bench/tabby-bench <flow> …`. Medians are over 10 interleaved
+before/after runs unless noted.
+
+| # | Change | Metric | Before | After |
+| --- | --- | --- | --- | --- |
+| 1 | Keyboard event tap on its own thread (b683ef8) | wait for a key press arriving during 50 ms of main-thread work | 43.721 ms | **0.013 ms** |
+| 1 | …plus key-up unsubscribed and `NSEvent` built only while filtering | tap handling per ordinary key press | 2407 ns (2 events) | **19 ns (1 event)** |
+| 3 | One batched AX read per window (4c14fd7) | Accessibility round-trips per window per listing (counted from code) | 2–4 | **1** |
+| 4 | Dock badges read off the main thread (efc789a) | `activate()` main-thread block, 30 ms stand-in Dock walk | 35.145 ms | **0.100 ms** |
+| 5 | HUD views built only from mid-delay (cf7c053) | quick ⌘Tab main-thread CPU, 40 windows, list | 22.778 ms | **1.502 ms** |
+| 5 | | held ⌘Tab main-thread CPU until shown, 150 windows, list | 411.086 ms | **103.815 ms** |
+| 5 | | presenting (layout + order front), 150 windows, list | 5.259 ms | 0.518 ms (not slowed) |
+| 6 | Full window list skipped when no app is hidden (70f2841) | real `listWindows()` on this machine, no hidden apps (5 runs) | 5.3–6.5 ms | **1.6–2.4 ms** |
+| 6 | | the same with 1 hidden app | 6.3 ms | 6.0 ms (unchanged, as expected) |
+
+**Finding behind #5.** In the list style, each presented session's thumbnail
+refresh keeps filling the snapshot cache after the switch ends. Every
+delivery re-rendered the hidden list, and each render measured every title.
+At 150 windows that was about 70–130 off-screen renders and about 400 ms of
+main-thread CPU during the next ⌘Tab hold.
+
+**What's simulated or not measured:**
+- **#1:** the live tap needs Accessibility access, so it wasn't exercised.
+  The wait was measured on the run loop the tap's events are delivered on.
+- **#3:** counted from the code, not timed, because it needs Accessibility.
+- **#4:** uses a 30 ms stand-in for the Dock walk. The real gain equals the
+  real walk's duration, which the new `badges` timeline milestone shows.
+
+**Regression check:** `scripts/bench.sh` gave 36.1 / 5.9 / 4.2 / 1.9 /
+0.65 ms, against 35.9 / 5.8 / 3.9 / 1.8 / 0.66 ms at v1.7.
