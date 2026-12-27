@@ -72,7 +72,9 @@ final class WindowManager: Sendable {
             .filter { $0.activationPolicy == .regular }
             .map(\.processIdentifier)
         let pids = Set(visibleAndHidden0.map(\.pid)).union(regularPIDs).subtracting([selfPID])
-        let axByPID = Dictionary(uniqueKeysWithValues: pids.map { ($0, axWindowsByID(for: $0)) })
+        let axByPID = Dictionary(uniqueKeysWithValues: pids.map {
+            ($0, axWindowsByID(for: $0, timeout: Self.listingAXTimeout))
+        })
 
         let visibleAndHidden = standardWindows(visibleAndHidden0, axByPID: axByPID)
 
@@ -210,8 +212,13 @@ final class WindowManager: Sendable {
     /// the private `_AXUIElementGetWindow`, which returns the CoreGraphics window
     /// id backing an AX element. This is the only reliable way to pair a CG
     /// window with its AX window when frames are ambiguous.
-    private func axWindowsByID(for pid: pid_t) -> [CGWindowID: AXUIElement] {
+    ///
+    /// `timeout` (seconds) caps how long each Accessibility call to this app
+    /// (and to the window elements returned) may block; nil keeps the system
+    /// default, which is several seconds.
+    private func axWindowsByID(for pid: pid_t, timeout: Float? = nil) -> [CGWindowID: AXUIElement] {
         let appElement = AXUIElementCreateApplication(pid)
+        if let timeout { AXUIElementSetMessagingTimeout(appElement, timeout) }
         var windowsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
               let axWindows = windowsRef as? [AXUIElement]
@@ -221,11 +228,22 @@ final class WindowManager: Sendable {
         for axWindow in axWindows {
             var windowID: CGWindowID = 0
             if _AXUIElementGetWindow(axWindow, &windowID) == .success, windowID != 0 {
+                if let timeout { AXUIElementSetMessagingTimeout(axWindow, timeout) }
                 map[windowID] = axWindow
             }
         }
         return map
     }
+
+    /// Longest any one Accessibility call may block while building the
+    /// switcher's window list (seconds). Every ⌘Tab queries every running app
+    /// synchronously before the HUD can appear, so with the system default
+    /// (several seconds per call) one busy or hung app stalled the whole
+    /// switcher. A timed-out app degrades gracefully: its CoreGraphics windows
+    /// are kept unverified (see `standardWindows`), it just can't contribute
+    /// minimized windows or AX-only titles this time. Raising and minimizing
+    /// a window keep the default, so a slow app can still be switched to.
+    static let listingAXTimeout: Float = 0.5
 
     private func isStandardWindow(_ axWindow: AXUIElement) -> Bool {
         // Missing subrole info: don't over-filter.
