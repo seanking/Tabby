@@ -202,6 +202,14 @@ final class SwitcherController: ObservableObject {
             await manager.currentShareableContent()
         }
 
+        // Reading the Dock's badge labels is synchronous Accessibility IPC to
+        // the Dock; run it off the main thread, alongside the window listing,
+        // instead of inline before the HUD can be prepared. Skipped entirely
+        // when badges aren't shown.
+        let badgeTask: Task<[String: String], Never>? = showBadgesEnabled
+            ? Task.detached(priority: .userInitiated) { manager.notificationBadges() }
+            : nil
+
         let start = ContinuousClock.now
         let activateInterval = thumbnailSignposter.beginInterval("Activate")
         defer { thumbnailSignposter.endInterval("Activate", activateInterval) }
@@ -225,9 +233,18 @@ final class SwitcherController: ObservableObject {
         icons = Dictionary(uniqueKeysWithValues: Set(list.map(\.pid)).compactMap { pid in
             windowManager.icon(for: pid).map { (pid, $0) }
         })
-        // Walking the Dock's AX tree for badge labels is wasted work when
-        // they're not even shown.
-        badges = showBadgesEnabled ? badgesByPID(for: list) : [:]
+        // Filled in once the Dock walk started above finishes — normally well
+        // within the activation delay.
+        badges = [:]
+        if let badgeTask {
+            let session = sessionID
+            Task { [weak self] in
+                let badgesByName = await badgeTask.value
+                guard let self, session == self.sessionID else { return }
+                self.badges = self.badgesByPID(for: list, badgesByName: badgesByName)
+                self.markTimeline(.badges)
+            }
+        }
 
         // Drop cache entries for windows that no longer exist, then seed the
         // visible thumbnails from the cache so hidden/minimized windows show
@@ -515,8 +532,7 @@ final class SwitcherController: ObservableObject {
 
     /// Maps the Dock's badge labels (keyed by app name) onto the pids present
     /// in the window list, using each running app's localized name.
-    private func badgesByPID(for windows: [WindowInfo]) -> [pid_t: String] {
-        let badgesByName = windowManager.notificationBadges()
+    private func badgesByPID(for windows: [WindowInfo], badgesByName: [String: String]) -> [pid_t: String] {
         guard !badgesByName.isEmpty else { return [:] }
 
         return Dictionary(uniqueKeysWithValues: Set(windows.map(\.pid)).compactMap { pid -> (pid_t, String)? in
@@ -975,8 +991,10 @@ struct SwitchTimeline: Equatable, Sendable {
     enum Mark: String, CaseIterable, Sendable {
         /// `listWindows()` returned.
         case listed
-        /// Icons, badges and cached thumbnails were loaded (activation done).
+        /// Icons and cached thumbnails were loaded (activation done).
         case snapshot
+        /// The Dock's notification badges arrived (read off the main thread).
+        case badges
         /// The HUD was asked to appear (activation delay elapsed, or Tab).
         case presented
         /// The HUD was laid out and ordered front.

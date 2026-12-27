@@ -23,6 +23,9 @@ struct BenchWindowSource {
     var contentDelay: Duration
     var captureDelay: Duration
     var image: (WindowInfo) -> NSImage
+    /// How long the stand-in Dock badge walk blocks (the real one is
+    /// synchronous Accessibility IPC to the Dock).
+    var badgeDelay: TimeInterval = 0
 }
 nonisolated(unsafe) var benchWindowSource: BenchWindowSource?
 #endif
@@ -296,7 +299,10 @@ final class WindowManager: Sendable {
     /// tile's `AXStatusLabel`. Returns a map of Dock item (app) name to badge.
     func notificationBadges() -> [String: String] {
         #if TABBY_BENCH
-        if benchWindowSource != nil { return [:] }
+        if let source = benchWindowSource {
+            if source.badgeDelay > 0 { Thread.sleep(forTimeInterval: source.badgeDelay) }
+            return [:]
+        }
         #endif
         guard let dockPID = NSRunningApplication
             .runningApplications(withBundleIdentifier: "com.apple.dock")

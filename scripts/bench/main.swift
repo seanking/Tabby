@@ -320,6 +320,52 @@ let icons = Dictionary(uniqueKeysWithValues: pids.map { pid in
         let hiddenApps = NSWorkspace.shared.runningApplications.filter(\.isHidden).count
         print(String(format: "%@ %.4f %d  (windows listed %d, hidden apps %d)", flow, median(samples), samples.count, count, hiddenApps))
 
+    case "quick_switch":
+        // A quick ⌘Tab (released before the HUD appears) through the real
+        // controller, after one earlier presented session so the hidden panel
+        // exists, as it does in normal use. Window list and Dock badges come
+        // from `benchWindowSource` (args: windows, style list|thumbnails,
+        // stand-in Dock badge walk ms). Prints the median time activate()
+        // blocks the main thread and the main thread's CPU time over the
+        // following 30 ms (where any layout of the hidden HUD lands).
+        let quickStyle = args.count >= 4 ? args[3] : "list"
+        let badgeMS = args.count >= 5 ? Double(args[4]) ?? 0 : 0
+        UserDefaults.standard.register(defaults: [SettingsKey.switcherStyle: quickStyle])
+        benchWindowSource = BenchWindowSource(
+            windows: windows,
+            contentDelay: .milliseconds(5),
+            captureDelay: .milliseconds(5),
+            image: { _ in NSImage(size: NSSize(width: 1, height: 1)) },
+            badgeDelay: badgeMS / 1000
+        )
+        func spinFor(_ seconds: Double) {
+            let end = Date().addingTimeInterval(seconds)
+            while Date() < end { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.001)) }
+        }
+        func cpu() -> UInt64 { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) }
+        let controller = SwitcherController()
+        controller.benchActivate()
+        let deadline = Date().addingTimeInterval(5)
+        while !controller.benchIsPresented, Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.001)) }
+        controller.benchCancel()
+        spinFor(0.1)
+        var blocked: [Double] = [], mainCPU: [Double] = []
+        for i in 0..<13 {
+            let c0 = cpu(), t0 = now()
+            controller.benchActivate()
+            let t1 = now()
+            spinFor(0.03)
+            let c1 = cpu()
+            controller.benchCancel()
+            spinFor(0.05)
+            if i >= 3 {
+                blocked.append(Double(t1 - t0) / 1e6)
+                mainCPU.append(Double(c1 - c0) / 1e6)
+            }
+        }
+        print(String(format: "%@ activate_blocks_ms %.3f  main_cpu_ms %.3f  (%d windows, %@, badge walk %.0f ms)",
+                     flow, median(blocked), median(mainCPU), windows.count, quickStyle, badgeMS))
+
     case "menu_open":
         // Opening the menu-bar item (rebuilt on every open) with the window list.
         let menu = NSMenu()
