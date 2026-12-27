@@ -409,6 +409,62 @@ let icons = Dictionary(uniqueKeysWithValues: pids.map { pid in
         print(String(format: "%@ present_ms %.3f  main_cpu_to_shown_ms %.3f  list_renders %.0f  (%d windows, %@)",
                      flow, median(present), median(cpuToShown), median(renders), windows.count, holdStyle))
 
+    case "tap_cost":
+        // Per-event cost of the keyboard tap's handler for ordinary typing
+        // while the switcher is idle (every key press on the Mac goes through
+        // it). Prints median ns per key press (all events it subscribes to).
+        let tap = EventTapManager()
+        let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
+        let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)!
+        let perPress = EventTapManager.benchEventsPerKeyPress
+        var samples: [Double] = []
+        for round in 0..<12 {
+            let t0 = now()
+            for _ in 0..<2000 {
+                _ = tap.benchHandle(.keyDown, down)
+                if perPress > 1 { _ = tap.benchHandle(.keyUp, up) }
+            }
+            let t1 = now()
+            if round >= 2 { samples.append(Double(t1 - t0) / 2000) }
+        }
+        print(String(format: "%@ ns_per_key_press %.0f  events_per_key_press %d", flow, median(samples), perPress))
+
+    case "tap_wait":
+        // How long a key press waits to be handled when it arrives while
+        // Tabby's main thread is busy (50 ms of work, e.g. listing windows or
+        // a layout pass). The press is scheduled onto the run loop the tap's
+        // events are delivered on (the tap's own mach-port source uses the
+        // same run loop), 5 ms into the busy period.
+        let tap = EventTapManager()
+        let loop = tap.benchTapRunLoop()
+        let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
+        var waits: [Double] = []
+        for _ in 0..<12 {
+            let handledAt = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+            handledAt.pointee = 0
+            let scheduledAt = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+            let poster = Thread {
+                Thread.sleep(forTimeInterval: 0.005)
+                scheduledAt.pointee = now()
+                CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) {
+                    _ = tap.benchHandle(.keyDown, down)
+                    handledAt.pointee = now()
+                }
+                CFRunLoopWakeUp(loop)
+            }
+            let busyStart = now()
+            poster.start()
+            while now() - busyStart < 50_000_000 {}   // main thread busy for 50 ms
+            let end = Date().addingTimeInterval(1)
+            while handledAt.pointee == 0, Date() < end {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.001))
+            }
+            waits.append(Double(handledAt.pointee - scheduledAt.pointee) / 1e6)
+            handledAt.deallocate(); scheduledAt.deallocate()
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        print(String(format: "%@ key_press_wait_ms %.3f  (max %.3f)", flow, median(waits), waits.max() ?? 0))
+
     case "menu_open":
         // Opening the menu-bar item (rebuilt on every open) with the window list.
         let menu = NSMenu()

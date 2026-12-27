@@ -289,3 +289,102 @@ struct KeyDecisionTests {
         #expect(latched.isLatched)
     }
 }
+
+/// Covers the event tap's session state, which the tap (on its own thread)
+/// and the controller (on the main thread) both change.
+@Suite("Tap session")
+struct TapSessionTests {
+    private typealias Decision = EventTapManager.KeyDecision
+
+    private let activate = Decision(action: .activate, swallow: true, isSwitcherActive: true)
+
+    @Test func activationStartsANewGeneration() {
+        var session = TapSession()
+
+        session.apply(activate)
+
+        #expect(session.isSwitcherActive)
+        #expect(session.generation == 1)
+    }
+
+    @Test func endingAnOlderSessionLeavesANewerOneRunning() {
+        // Given: session 1 committed by the tap, and session 2 already begun
+        var session = TapSession()
+        session.apply(activate)
+        _ = session.commandReleased()
+        session.apply(activate)
+
+        // When: the controller finishes tearing down session 1
+        session.end(generation: 1)
+
+        // Then
+        #expect(session.isSwitcherActive)
+        #expect(session.generation == 2)
+    }
+
+    @Test func endingTheCurrentSessionResetsEverything() {
+        var session = TapSession()
+        session.apply(Decision(action: .activate, swallow: true, isSwitcherActive: true, isFiltering: true, isLatched: true))
+
+        session.end(generation: session.generation)
+
+        #expect(!session.isSwitcherActive)
+        #expect(!session.isFiltering)
+        #expect(!session.isLatched)
+    }
+
+    @Test func endWithoutAGenerationEndsAnySession() {
+        var session = TapSession()
+        session.apply(activate)
+
+        session.end(generation: nil)
+
+        #expect(!session.isSwitcherActive)
+    }
+
+    @Test func releasingCommandCommitsOnlyAPlainActiveSession() {
+        var idle = TapSession()
+        let idleCommits = idle.commandReleased()
+        #expect(!idleCommits)
+
+        var plain = TapSession()
+        plain.apply(activate)
+        let plainCommits = plain.commandReleased()
+        #expect(plainCommits)
+        #expect(!plain.isSwitcherActive)
+
+        var filtering = TapSession()
+        filtering.apply(Decision(action: .activate, swallow: true, isSwitcherActive: true, isFiltering: true))
+        let filteringCommits = filtering.commandReleased()
+        #expect(!filteringCommits)
+        #expect(filtering.isSwitcherActive)
+
+        var latched = TapSession()
+        latched.apply(Decision(action: .advance(reverse: false), swallow: true, isSwitcherActive: true, isLatched: true))
+        let latchedCommits = latched.commandReleased()
+        #expect(!latchedCommits)
+    }
+
+    @Test func aLatchedMenuSessionGetsItsOwnGeneration() {
+        var session = TapSession()
+        session.apply(activate)
+
+        let generation = session.beginLatched()
+
+        let commits = session.commandReleased()
+        #expect(generation == 2)
+        #expect(session.isLatched)
+        #expect(!commits)
+    }
+
+    @Test func filteringNeedsAnActiveSession() {
+        var idle = TapSession()
+        idle.beginFiltering()
+        #expect(!idle.isFiltering)
+
+        var active = TapSession()
+        active.apply(activate)
+        active.beginFiltering()
+        #expect(active.isFiltering)
+    }
+}

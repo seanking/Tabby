@@ -102,6 +102,10 @@ final class SwitcherController: ObservableObject {
         UserDefaults.standard.object(forKey: SettingsKey.activationDelay) as? Double ?? SettingsKey.defaultActivationDelay
     }
 
+    /// The event tap's session this switch belongs to, so ending it can't
+    /// reset a newer session the tap (on its own thread) has already begun.
+    private var tapGeneration: Int?
+
     /// Fires the dwell preview if the selection is held long enough.
     private var dwellTask: Task<Void, Never>?
 
@@ -182,7 +186,10 @@ final class SwitcherController: ObservableObject {
     }
 
     func start() {
-        eventTap.onActivate = { [weak self] in self?.activate() }
+        eventTap.onActivate = { [weak self] generation in
+            self?.tapGeneration = generation
+            self?.activate()
+        }
         eventTap.onAdvance = { [weak self] reverse in self?.advance(reverse: reverse) }
         eventTap.onCommandReleased = { [weak self] in self?.commit() }
         eventTap.onSelect = { [weak self] in self?.commit() }
@@ -310,7 +317,7 @@ final class SwitcherController: ObservableObject {
         activate()
         guard !windows.isEmpty else { return }
         presentPanel()
-        eventTap.beginLatchedSession()
+        tapGeneration = eventTap.beginLatchedSession()
     }
 
     /// ⌘, while switching: dismiss the HUD and hand off to the owner to open
@@ -760,7 +767,7 @@ final class SwitcherController: ObservableObject {
         // Clear the tap's session flags too, so a switch that ends here (rather
         // than via a Return/Esc/Cmd-release keystroke the tap sees) can't leave
         // stale filter/latch state to block the next session's commit.
-        eventTap.endSession()
+        eventTap.endSession(generation: tapGeneration)
         removeClickMonitors()
         hidePanel()
     }
