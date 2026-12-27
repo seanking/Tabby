@@ -13,6 +13,20 @@ let thumbnailSignposter = OSSignposter(
     category: "Thumbnails"
 )
 
+#if TABBY_BENCH
+/// Bench-only stand-in for the live window list and ScreenCaptureKit
+/// (compiled only into `scripts/bench`'s harness): generated windows, and
+/// captures that take a fixed time, so the controller's real session timing
+/// can be measured without real windows or Screen Recording access.
+struct BenchWindowSource {
+    var windows: [WindowInfo]
+    var contentDelay: Duration
+    var captureDelay: Duration
+    var image: (WindowInfo) -> NSImage
+}
+nonisolated(unsafe) var benchWindowSource: BenchWindowSource?
+#endif
+
 /// Enumerates on-screen windows across every app and can raise/focus one of
 /// them by combining the CoreGraphics window list (for ordering, bounds and
 /// thumbnails) with the Accessibility API (for actually focusing a specific
@@ -24,6 +38,9 @@ final class WindowManager: Sendable {
     /// approximates most-recently-used order — the same list Windows 11's
     /// Alt+Tab shows (individual windows, not grouped by app).
     func listWindows() -> [WindowInfo] {
+        #if TABBY_BENCH
+        if let source = benchWindowSource { return source.windows }
+        #endif
         // The on-screen list excludes hidden apps (their windows aren't on
         // screen), so query the full window list too and append any windows
         // that belong to a hidden app, flagged so the UI can gray them out.
@@ -217,7 +234,10 @@ final class WindowManager: Sendable {
     }
 
     func icon(for pid: pid_t) -> NSImage? {
-        NSRunningApplication(processIdentifier: pid)?.icon
+        #if TABBY_BENCH
+        if benchWindowSource != nil { return nil }
+        #endif
+        return NSRunningApplication(processIdentifier: pid)?.icon
     }
 
     /// Hides the app owning the given pid (equivalent to the app receiving ⌘H).
@@ -243,6 +263,9 @@ final class WindowManager: Sendable {
     /// directly, so we walk the Dock's Accessibility tree and read each app
     /// tile's `AXStatusLabel`. Returns a map of Dock item (app) name to badge.
     func notificationBadges() -> [String: String] {
+        #if TABBY_BENCH
+        if benchWindowSource != nil { return [:] }
+        #endif
         guard let dockPID = NSRunningApplication
             .runningApplications(withBundleIdentifier: "com.apple.dock")
             .first?.processIdentifier
@@ -303,6 +326,12 @@ final class WindowManager: Sendable {
     /// switcher) can share a single enumeration instead of each repeating
     /// this relatively expensive, WindowServer-wide call on its own.
     func currentShareableContent() async -> SCShareableContent? {
+        #if TABBY_BENCH
+        if let source = benchWindowSource {
+            try? await Task.sleep(for: source.contentDelay)
+            return nil
+        }
+        #endif
         let state = thumbnailSignposter.beginInterval("ShareableContent")
         defer { thumbnailSignposter.endInterval("ShareableContent", state) }
         return try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -322,6 +351,12 @@ final class WindowManager: Sendable {
     /// window's own, so its aspect ratio is unaffected either way.
     func thumbnail(for window: WindowInfo, in content: SCShareableContent?, maxSize: CGSize) async -> NSImage? {
         guard #available(macOS 14.0, *) else { return nil }
+        #if TABBY_BENCH
+        if let source = benchWindowSource {
+            do { try await Task.sleep(for: source.captureDelay) } catch { return nil }
+            return source.image(window)
+        }
+        #endif
         guard let scWindow = content?.windows.first(where: { $0.windowID == window.id }) else {
             return nil
         }

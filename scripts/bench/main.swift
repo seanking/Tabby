@@ -255,6 +255,53 @@ let icons = Dictionary(uniqueKeysWithValues: pids.map { pid in
         }
         report(samples)
 
+    case "thumbs_session":
+        // A full Thumbnails-style ⌘Tab held past the activation delay,
+        // through the controller's real activate → delay → present → capture
+        // path. Window list and ScreenCaptureKit are replaced by
+        // `benchWindowSource` with fixed latencies (args: windows,
+        // content-enumeration ms, per-capture ms). Each session starts with
+        // an empty thumbnail cache (fresh controller), like the first switch
+        // after launch or a set of newly opened windows.
+        // Prints: filled-at-open count, ms from HUD shown until the grid is
+        // full (0 if already full), and ms from ⌘Tab until full.
+        let contentMS = args.count >= 4 ? Int(args[3]) ?? 80 : 80
+        let captureMS = args.count >= 5 ? Int(args[4]) ?? 30 : 30
+        let tile = switcherTileSize(scale: SettingsKey.defaultScale, screenSize: screen.size)
+        let images = Dictionary(uniqueKeysWithValues: windows.map { w in
+            (w.id, captureLikeImage(w, box: tile, hue: CGFloat(w.id % 97) / 97))
+        })
+        benchWindowSource = BenchWindowSource(
+            windows: windows,
+            contentDelay: .milliseconds(contentMS),
+            captureDelay: .milliseconds(captureMS),
+            image: { images[$0.id]! }
+        )
+        func spin(until done: () -> Bool, limit: Double = 10) {
+            let deadline = Date().addingTimeInterval(limit)
+            while !done(), Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.0005))
+            }
+        }
+        var filledAtOpen: [Double] = [], afterOpen: [Double] = [], total: [Double] = []
+        for _ in 0..<6 {
+            let controller = SwitcherController()
+            let t0 = now()
+            controller.benchActivate()
+            spin { controller.benchIsPresented }
+            let shown = now()
+            let atOpen = controller.benchThumbnailCount
+            spin { controller.benchThumbnailCount == windows.count }
+            let full = now()
+            controller.benchCancel()
+            spin(until: { false }, limit: 0.05)
+            filledAtOpen.append(Double(atOpen))
+            afterOpen.append(Double(full - shown) / 1e6)
+            total.append(Double(full - t0) / 1e6)
+        }
+        print(String(format: "%@ filled_at_open %.0f/%d  shown_to_full_ms %.1f  cmdtab_to_full_ms %.1f",
+                     flow, median(filledAtOpen), windows.count, median(afterOpen), median(total)))
+
     case "menu_open":
         // Opening the menu-bar item (rebuilt on every open) with the window list.
         let menu = NSMenu()

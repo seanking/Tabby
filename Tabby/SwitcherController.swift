@@ -751,7 +751,7 @@ final class SwitcherController: ObservableObject {
         // fresh one if there isn't one (e.g. a second refresh).
         let prefetched = shareableContentTask
         shareableContentTask = nil
-        thumbnailTask = Task.detached(priority: .userInitiated) {
+        thumbnailTask = Task.detached(priority: .userInitiated) { [weak self] in
             let refresh = thumbnailSignposter.beginInterval("Refresh", "\(snapshot.count) windows")
             defer { thumbnailSignposter.endInterval("Refresh", refresh) }
             var deliveredFirst = false
@@ -821,7 +821,9 @@ final class SwitcherController: ObservableObject {
         let panel = panel ?? makePanel()
         self.panel = panel
         centerOnActiveScreen(panel)
+        #if !TABBY_BENCH
         panel.orderFrontRegardless()
+        #endif
     }
 
     /// Re-fits the panel to its content after the window list shrinks (e.g. an
@@ -1082,6 +1084,14 @@ extension SwitcherController {
     func benchDeliver(_ id: CGWindowID, _ image: NSImage) {
         thumbnails[id] = image
     }
+
+    /// A whole real session: `activate()` (window list and captures come from
+    /// `benchWindowSource`), the activation-delay timer, then `cancel()`.
+    /// The panel is laid out but never ordered on screen in bench builds.
+    func benchActivate() { activate() }
+    var benchIsPresented: Bool { isPanelPresented }
+    var benchThumbnailCount: Int { thumbnails.count }
+    func benchCancel() { cancel() }
 
     /// Mirrors `commit()`/`endPresentation()` clearing the list.
     func benchEnd() {
