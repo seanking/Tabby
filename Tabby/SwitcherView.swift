@@ -241,10 +241,10 @@ func switcherPreviewSize(scale: Double, screenSize: CGSize) -> CGSize {
 func switcherDisplayName(for window: WindowInfo, showAppName: Bool) -> String {
     let app = window.ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
     let rawTitle = window.title.trimmingCharacters(in: .whitespacesAndNewlines)
-    let title = rawTitle
-        .components(separatedBy: "—")
-        .last?
-        .trimmingCharacters(in: .whitespacesAndNewlines) ?? rawTitle
+    // Only the last em-dash segment is used, so find that one separator
+    // instead of splitting the whole title with a Foundation search.
+    let lastSegment = rawTitle.lastIndex(of: "—").map { rawTitle[rawTitle.index(after: $0)...] } ?? rawTitle[...]
+    let title = lastSegment.trimmingCharacters(in: .whitespacesAndNewlines)
 
     guard showAppName else {
         return title.isEmpty ? app : title
