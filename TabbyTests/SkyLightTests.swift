@@ -25,10 +25,11 @@ struct SkyLightTests {
         // Given a pid no process can have
 
         // When
-        let brought = SkyLight.bringToFront(pid: pid_t.max, windowID: windowID)
+        let result = SkyLight.bringToFront(pid: pid_t.max, windowID: windowID)
 
-        // Then it reports failure so activation falls back
-        #expect(brought == false)
+        // Then it reports failure so activation falls back, posting nothing
+        #expect(result.fronted == false)
+        #expect(result.keyEvents.isEmpty)
     }
 
     // MARK: Key-window event record
@@ -81,5 +82,58 @@ struct SkyLightTests {
         // Then nothing else is stray data the WindowServer could misread
         let others = record.indices.filter { !setOffsets.contains($0) }
         #expect(others.allSatisfy { record[$0] == 0 })
+    }
+}
+
+/// Covers the count `activate(_:)` logs after a switch: how many of the target
+/// app's other windows ended up above every other app's windows.
+@Suite("Stray windows in front")
+struct StrayWindowsTests {
+    private let app: pid_t = 100
+    private let other: pid_t = 200
+    private let tabby: pid_t = 300
+
+    @Test func onlyTargetInFrontIsZero() {
+        // Given the target alone above another app, with the app's other windows behind
+        let order: [(pid: pid_t, id: CGWindowID)] = [(app, 1), (other, 9), (app, 2), (app, 3)]
+
+        // When
+        let stray = WindowManager.strayWindowsInFront(order: order, pid: app, target: 1, ignoring: tabby)
+
+        // Then
+        #expect(stray == 0)
+    }
+
+    @Test func allWindowsPulledForwardCountsTheOthers() {
+        // Given every window of the app above the other app
+        let order: [(pid: pid_t, id: CGWindowID)] = [(app, 1), (app, 2), (app, 3), (other, 9)]
+
+        // When
+        let stray = WindowManager.strayWindowsInFront(order: order, pid: app, target: 1, ignoring: tabby)
+
+        // Then the two non-target windows count
+        #expect(stray == 2)
+    }
+
+    @Test func tabbysOwnWindowsAreIgnored() {
+        // Given Tabby's window interleaved at the top
+        let order: [(pid: pid_t, id: CGWindowID)] = [(tabby, 7), (app, 2), (tabby, 8), (app, 1), (other, 9)]
+
+        // When
+        let stray = WindowManager.strayWindowsInFront(order: order, pid: app, target: 1, ignoring: tabby)
+
+        // Then
+        #expect(stray == 1)
+    }
+
+    @Test func anotherAppOnTopIsZero() {
+        // Given another app's window on top (the app is behind)
+        let order: [(pid: pid_t, id: CGWindowID)] = [(other, 9), (app, 2), (app, 1)]
+
+        // When
+        let stray = WindowManager.strayWindowsInFront(order: order, pid: app, target: 1, ignoring: tabby)
+
+        // Then
+        #expect(stray == 0)
     }
 }

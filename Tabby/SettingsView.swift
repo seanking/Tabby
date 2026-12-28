@@ -28,6 +28,9 @@ enum SettingsKey {
     /// Diagnostics only: how many window captures run at once (default 4).
     static let debugCaptureConcurrency = "debugThumbnailCaptureConcurrency"
     static let defaultCaptureConcurrency = 4
+    /// Diagnostics only: how a switch raises the chosen window, one of
+    /// `WindowManager.RaiseStrategy` (see `scripts/raise-check.sh`).
+    static let debugRaiseStrategy = "debugRaiseStrategy"
 
     /// Whether the switcher's filter bar is always shown, rather than only after
     /// Cmd+F. Shared so the settings UI and the switcher agree when unset.

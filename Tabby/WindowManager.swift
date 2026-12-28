@@ -433,22 +433,135 @@ final class WindowManager: Sendable {
             AXUIElementSetAttributeValue(axWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
 
+        let strategy = RaiseStrategy.current
+        let strayBefore = Self.strayWindowsInFront(of: window.pid, target: window.id)
+        let wasActive = app?.isActive ?? false
+
         // Public activation is app-wide and tends to pull every one of the
         // app's windows above other apps. SkyLight can front the process with
         // only this window on top, so prefer it when it's available.
-        if SkyLight.bringToFront(pid: window.pid, windowID: window.id) {
-            if let axWindow {
-                AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
+        let front = SkyLight.bringToFront(pid: window.pid, windowID: window.id)
+        if front.fronted {
+            var raise = RaiseReport(strategy: strategy, wasActive: wasActive, strayBefore: strayBefore, keyEvents: front.keyEvents)
+            switch strategy {
+            case .immediate:
+                if let axWindow { raise.raiseError = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString) }
+                raise.log(after: window)
+            case .afterActive:
+                Self.raiseWhenActive(axWindow, app: app, report: raise, window: window)
+            case .none:
+                raise.log(after: window)
             }
             return
         }
 
+        Self.raiseLog.log("raise: SkyLight unavailable, public activation")
         guard let axWindow else { return }
         AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
         AXUIElementSetAttributeValue(axWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(axWindow, kAXFocusedAttribute as CFString, kCFBooleanTrue)
 
         app?.activate()
+    }
+
+    // MARK: - Raise diagnostics
+
+    /// How `activate(_:)` raises the chosen window after SkyLight fronts its
+    /// app. Diagnostics only, not shown in Settings (`defaults write
+    /// <bundle> debugRaiseStrategy <name>`, see `scripts/raise-check.sh`).
+    enum RaiseStrategy: String {
+        /// Accessibility-raise the window right away (the behavior since 1.0).
+        case immediate
+        /// Wait (up to `activationWait`) until the app reports itself active,
+        /// then raise. An app that's asked to raise a window while still
+        /// inactive may activate itself, which brings all its windows forward.
+        case afterActive
+        /// Don't Accessibility-raise at all; rely on SkyLight alone.
+        case none
+
+        static var current: RaiseStrategy {
+            UserDefaults.standard.string(forKey: SettingsKey.debugRaiseStrategy)
+                .flatMap(RaiseStrategy.init(rawValue:)) ?? .immediate
+        }
+    }
+
+    static let raiseLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Tabby", category: "Raise")
+    /// Longest `.afterActive` waits for the app to become active.
+    static let activationWait: Duration = .milliseconds(300)
+    /// When the stacking is sampled after a switch: long enough for the app
+    /// to finish reordering its windows.
+    static let settleDelay: Duration = .milliseconds(350)
+
+    /// What one switch did, logged (counts and status codes only, no titles)
+    /// once the target app's windows have settled.
+    struct RaiseReport {
+        var strategy: RaiseStrategy
+        var wasActive: Bool
+        var strayBefore: Int
+        var keyEvents: [Int32]
+        var raiseError: AXError?
+        var waitedMS: Int?
+
+        func log(after window: WindowInfo) {
+            let report = self
+            Task { @MainActor in
+                try? await Task.sleep(for: WindowManager.settleDelay)
+                let after = WindowManager.strayWindowsInFront(of: window.pid, target: window.id)
+                let targetFront = WindowManager.isFrontmostOfOtherApps(window.id, pid: window.pid)
+                let raise = report.raiseError.map { "\($0.rawValue)" } ?? "skipped"
+                let wait = report.waitedMS.map { " waited \($0)ms," } ?? ""
+                WindowManager.raiseLog.log("raise: \(report.strategy.rawValue, privacy: .public),\(wait, privacy: .public) wasActive \(report.wasActive), keyEvents \(report.keyEvents, privacy: .public), axRaise \(raise, privacy: .public), target in front \(targetFront), other windows of app in front: before \(report.strayBefore) after \(after)")
+            }
+        }
+    }
+
+    private static func raiseWhenActive(_ axWindow: AXUIElement?, app: NSRunningApplication?, report: RaiseReport, window: WindowInfo) {
+        let start = ContinuousClock.now
+        Task { @MainActor in
+            var report = report
+            while !(app?.isActive ?? true), ContinuousClock.now - start < activationWait {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            let waited = ContinuousClock.now - start
+            report.waitedMS = Int(waited.components.seconds * 1000 + waited.components.attoseconds / 1_000_000_000_000_000)
+            if let axWindow { report.raiseError = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString) }
+            report.log(after: window)
+        }
+    }
+
+    /// Layer-0 on-screen windows, front to back, as (owner pid, window id).
+    private static func stackingOrder() -> [(pid: pid_t, id: CGWindowID)] {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return list.compactMap { info in
+            guard (info[kCGWindowLayer as String] as? Int) == 0,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let id = info[kCGWindowNumber as String] as? CGWindowID
+            else { return nil }
+            return (pid, id)
+        }
+    }
+
+    static func strayWindowsInFront(of pid: pid_t, target: CGWindowID) -> Int {
+        strayWindowsInFront(order: stackingOrder(), pid: pid, target: target, ignoring: ProcessInfo.processInfo.processIdentifier)
+    }
+
+    static func isFrontmostOfOtherApps(_ target: CGWindowID, pid: pid_t) -> Bool {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        return stackingOrder().first { $0.pid != selfPID }?.id == target
+    }
+
+    /// How many of `pid`'s windows, other than `target`, sit above the
+    /// frontmost window of any other app (ignoring `ignoring`, i.e. Tabby).
+    /// After switching to `target`, anything above zero means the switch
+    /// pulled more than the one window forward. Pure so it can be tested.
+    static func strayWindowsInFront(order: [(pid: pid_t, id: CGWindowID)], pid: pid_t, target: CGWindowID, ignoring: pid_t) -> Int {
+        var count = 0
+        for entry in order where entry.pid != ignoring {
+            guard entry.pid == pid else { break }
+            if entry.id != target { count += 1 }
+        }
+        return count
     }
 }
 
@@ -541,23 +654,31 @@ enum SkyLight {
         getProcessForPID != nil && setFrontProcessWithOptions != nil && postEventRecordTo != nil
     }
 
+    /// The outcome of `bringToFront`: whether the process was fronted, and
+    /// the status of each key-window event record posted (0 is success).
+    struct FrontResult {
+        var fronted: Bool
+        var keyEvents: [Int32] = []
+    }
+
     /// Makes `pid` the frontmost process with only `windowID` brought forward,
-    /// then makes that window key. Returns false if the private symbols are
-    /// unavailable or the process can't be found.
-    static func bringToFront(pid: pid_t, windowID: CGWindowID) -> Bool {
-        guard let getProcessForPID, let setFrontProcessWithOptions, let postEventRecordTo else { return false }
+    /// then makes that window key. `fronted` is false if the private symbols
+    /// are unavailable or the process can't be found.
+    static func bringToFront(pid: pid_t, windowID: CGWindowID) -> FrontResult {
+        guard let getProcessForPID, let setFrontProcessWithOptions, let postEventRecordTo else { return FrontResult(fronted: false) }
 
         var psn = ProcessSerialNumber()
-        guard getProcessForPID(pid, &psn) == noErr else { return false }
-        guard setFrontProcessWithOptions(&psn, windowID, userGeneratedMode) == .success else { return false }
+        guard getProcessForPID(pid, &psn) == noErr else { return FrontResult(fronted: false) }
+        guard setFrontProcessWithOptions(&psn, windowID, userGeneratedMode) == .success else { return FrontResult(fronted: false) }
 
         // Make the window key by posting the two synthetic WindowServer event
         // records (0x01, then 0x02) that a click on the window would produce.
+        var result = FrontResult(fronted: true)
         for kind: UInt8 in [0x01, 0x02] {
             var bytes = keyWindowEventRecord(kind: kind, windowID: windowID)
-            _ = postEventRecordTo(&psn, &bytes)
+            result.keyEvents.append(postEventRecordTo(&psn, &bytes).rawValue)
         }
-        return true
+        return result
     }
 
     /// Builds one of the event records `bringToFront` posts to make a window
