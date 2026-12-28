@@ -486,6 +486,13 @@ extension AppDelegate {
                         WindowManager.stackingOrderForSelfTest().prefix(6).map { $0.id == coverID ? "C" : $0.id == target.id ? "t" : $0.pid == pid ? "o" : "x" }.joined()
                     }
                     let shapeBefore = shapeNow()
+                    // "hidden": ⌘H the target app first; switching to it must
+                    // still bring the chosen window back (via unhide()).
+                    if name == "hidden" {
+                        NSRunningApplication(processIdentifier: pid)?.hide()
+                        await pause(700)
+                        defaults.set("immediate", forKey: SettingsKey.debugRaiseStrategy)
+                    }
                     if viaKeys {
                         await Self.pressCommandTab(holdMS: name == "keysHold" ? 900 : 40)
                     } else {
