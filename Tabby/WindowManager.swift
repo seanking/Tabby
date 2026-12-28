@@ -423,9 +423,26 @@ final class WindowManager: Sendable {
     /// window, found by its exact CoreGraphics window id via the AX map.
     func activate(_ window: WindowInfo) {
         let app = NSRunningApplication(processIdentifier: window.pid)
+        let strategy = RaiseStrategy.current
+        switch strategy {
+        case .control:
+            return
+        case .unhideOnly:
+            let wasHidden = app?.isHidden ?? false
+            let result = app?.unhide() ?? false
+            Self.raiseLog.log("raise: unhideOnly, wasHidden \(wasHidden), returned \(result)")
+            return
+        case .immediate, .legacyUnhide:
+            break
+        }
+
         // A hidden app (⌘H) won't show its windows on activate alone — unhide
-        // first so the raised window actually becomes visible. No-op otherwise.
-        app?.unhide()
+        // first so the raised window actually becomes visible. Only when it's
+        // really hidden: on a visible app `unhide()` isn't a no-op, it brings
+        // every one of the app's windows in front of other apps.
+        if app?.isHidden == true || strategy == .legacyUnhide {
+            app?.unhide()
+        }
 
         let axWindow = axWindowsByID(for: window.pid)[window.id]
         // Restore the window if it was minimized before bringing it forward.
@@ -433,7 +450,6 @@ final class WindowManager: Sendable {
             AXUIElementSetAttributeValue(axWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
 
-        let strategy = RaiseStrategy.current
         let strayBefore = Self.strayWindowsInFront(of: window.pid, target: window.id)
         let wasActive = app?.isActive ?? false
 
@@ -443,15 +459,8 @@ final class WindowManager: Sendable {
         let front = SkyLight.bringToFront(pid: window.pid, windowID: window.id)
         if front.fronted {
             var raise = RaiseReport(strategy: strategy, wasActive: wasActive, strayBefore: strayBefore, keyEvents: front.keyEvents)
-            switch strategy {
-            case .immediate:
-                if let axWindow { raise.raiseError = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString) }
-                raise.log(after: window)
-            case .afterActive:
-                Self.raiseWhenActive(axWindow, app: app, report: raise, window: window)
-            case .none:
-                raise.log(after: window)
-            }
+            if let axWindow { raise.raiseError = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString) }
+            raise.log(after: window)
             return
         }
 
@@ -470,14 +479,16 @@ final class WindowManager: Sendable {
     /// app. Diagnostics only, not shown in Settings (`defaults write
     /// <bundle> debugRaiseStrategy <name>`, see `scripts/raise-check.sh`).
     enum RaiseStrategy: String {
-        /// Accessibility-raise the window right away (the behavior since 1.0).
+        /// The normal switch: `unhide()` only a hidden app, front it with
+        /// SkyLight, Accessibility-raise the window.
         case immediate
-        /// Wait (up to `activationWait`) until the app reports itself active,
-        /// then raise. An app that's asked to raise a window while still
-        /// inactive may activate itself, which brings all its windows forward.
-        case afterActive
-        /// Don't Accessibility-raise at all; rely on SkyLight alone.
-        case none
+        /// As `.immediate`, but calling `unhide()` even when the app isn't
+        /// hidden, as 1.0–1.7 did (for before/after comparison).
+        case legacyUnhide
+        /// Only `NSRunningApplication.unhide()`, nothing else.
+        case unhideOnly
+        /// Do nothing (the self-test's control).
+        case control
 
         static var current: RaiseStrategy {
             UserDefaults.standard.string(forKey: SettingsKey.debugRaiseStrategy)
@@ -486,8 +497,6 @@ final class WindowManager: Sendable {
     }
 
     static let raiseLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Tabby", category: "Raise")
-    /// Longest `.afterActive` waits for the app to become active.
-    static let activationWait: Duration = .milliseconds(300)
     /// When the stacking is sampled after a switch: long enough for the app
     /// to finish reordering its windows.
     static let settleDelay: Duration = .milliseconds(350)
@@ -500,7 +509,6 @@ final class WindowManager: Sendable {
         var strayBefore: Int
         var keyEvents: [Int32]
         var raiseError: AXError?
-        var waitedMS: Int?
 
         func log(after window: WindowInfo) {
             let report = self
@@ -509,23 +517,8 @@ final class WindowManager: Sendable {
                 let after = WindowManager.strayWindowsInFront(of: window.pid, target: window.id)
                 let targetFront = WindowManager.isFrontmostOfOtherApps(window.id, pid: window.pid)
                 let raise = report.raiseError.map { "\($0.rawValue)" } ?? "skipped"
-                let wait = report.waitedMS.map { " waited \($0)ms," } ?? ""
-                WindowManager.raiseLog.log("raise: \(report.strategy.rawValue, privacy: .public),\(wait, privacy: .public) wasActive \(report.wasActive), keyEvents \(report.keyEvents, privacy: .public), axRaise \(raise, privacy: .public), target in front \(targetFront), other windows of app in front: before \(report.strayBefore) after \(after)")
+                WindowManager.raiseLog.log("raise: \(report.strategy.rawValue, privacy: .public), wasActive \(report.wasActive), keyEvents \(report.keyEvents, privacy: .public), axRaise \(raise, privacy: .public), target in front \(targetFront), other windows of app in front: before \(report.strayBefore) after \(after)")
             }
-        }
-    }
-
-    private static func raiseWhenActive(_ axWindow: AXUIElement?, app: NSRunningApplication?, report: RaiseReport, window: WindowInfo) {
-        let start = ContinuousClock.now
-        Task { @MainActor in
-            var report = report
-            while !(app?.isActive ?? true), ContinuousClock.now - start < activationWait {
-                try? await Task.sleep(for: .milliseconds(5))
-            }
-            let waited = ContinuousClock.now - start
-            report.waitedMS = Int(waited.components.seconds * 1000 + waited.components.attoseconds / 1_000_000_000_000_000)
-            if let axWindow { report.raiseError = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString) }
-            report.log(after: window)
         }
     }
 
@@ -541,6 +534,21 @@ final class WindowManager: Sendable {
             return (pid, id)
         }
     }
+
+    #if DEBUG
+    static func stackingOrderForSelfTest() -> [(pid: pid_t, id: CGWindowID)] { stackingOrder() }
+
+    /// How many of `pid`'s windows other than `except` sit above window
+    /// `cover` in `order` (front to back). Self-test only.
+    static func windowsAbove(_ cover: CGWindowID, in order: [(pid: pid_t, id: CGWindowID)], pid: pid_t, except: CGWindowID) -> Int {
+        var count = 0
+        for entry in order {
+            if entry.id == cover { return count }
+            if entry.pid == pid, entry.id != except { count += 1 }
+        }
+        return count
+    }
+    #endif
 
     static func strayWindowsInFront(of pid: pid_t, target: CGWindowID) -> Int {
         strayWindowsInFront(order: stackingOrder(), pid: pid, target: target, ignoring: ProcessInfo.processInfo.processIdentifier)

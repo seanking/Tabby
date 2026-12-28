@@ -3,12 +3,11 @@
 # from a running Tabby build of this branch (which logs one "raise:" line per
 # switch under the "Raise" category).
 #
-#   scripts/raise-check.sh [immediate|afterActive|none] [switches]
+#   scripts/raise-check.sh [immediate|legacyUnhide] [switches]
 #
-#   immediate    Accessibility-raise right after SkyLight fronts the app (1.0–1.7)
-#   afterActive  wait until the app is active, then raise
-#   none         SkyLight only, no Accessibility raise
-#   switches     how many switches to collect (default 6)
+#   immediate     the normal switch (default)
+#   legacyUnhide  also call unhide() on apps that aren't hidden, as 1.0–1.7 did
+#   switches      how many switches to collect (default 6)
 #
 # While it waits, use Tabby to switch to a window of an app that has several
 # windows sitting behind another app's window, and repeat. It sets a hidden
@@ -24,8 +23,8 @@ BUNDLE=${BUNDLE:-dev.seanking.Tabby}
 
 case "$STRATEGY" in
   immediate) defaults delete "$BUNDLE" debugRaiseStrategy 2>/dev/null || true ;;
-  afterActive|none) defaults write "$BUNDLE" debugRaiseStrategy -string "$STRATEGY" ;;
-  *) echo "strategy must be immediate, afterActive or none" >&2; exit 2 ;;
+  legacyUnhide) defaults write "$BUNDLE" debugRaiseStrategy -string "$STRATEGY" ;;
+  *) echo "strategy must be immediate or legacyUnhide" >&2; exit 2 ;;
 esac
 trap 'defaults delete "$BUNDLE" debugRaiseStrategy 2>/dev/null || true' EXIT
 

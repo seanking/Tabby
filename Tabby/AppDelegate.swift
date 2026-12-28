@@ -21,6 +21,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // side effects: no Accessibility permission prompt, no global event tap,
         // and no menu-bar item.
         guard !AppDelegate.isRunningTests else { return }
+        #if DEBUG
+        // Debug-only measurement (see `runRaiseSelfTest`): skips the event tap
+        // and menu-bar item entirely, then quits.
+        if let output = UserDefaults.standard.string(forKey: "raiseSelfTest") {
+            runRaiseSelfTest(output: output)
+            return
+        }
+        #endif
 
         Self.applyDockIconVisibility()
         Self.applyAppearance()
@@ -384,3 +392,150 @@ func populateStatusMenu(
 
     menu.addItem(NSMenuItem(title: "Quit Tabby", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 }
+
+#if DEBUG
+// MARK: - Raise self-test (Debug builds only)
+
+extension AppDelegate {
+    /// Measures what each `WindowManager.RaiseStrategy` does to the stacking
+    /// order, against the target app's open windows (TextEdit unless
+    /// `-raiseSelfTestTarget` says otherwise). Each trial covers them with a
+    /// window of this app, checks the cover really is in front of all of
+    /// them, switches to one of the target's windows and counts how many of
+    /// its *other* windows ended up above the cover. Launched by
+    /// `scripts/raise-selftest.sh` with `-raiseSelfTest <file>`; writes counts
+    /// only (no titles) to that file, then quits. Runs in the app because the
+    /// Accessibility raise needs the app's own Accessibility permission.
+    fileprivate func runRaiseSelfTest(output: String) {
+        let defaults = UserDefaults.standard
+        let trials = max(defaults.integer(forKey: "raiseSelfTestTrials"), 1)
+        let strategies = (defaults.string(forKey: "raiseSelfTestStrategies") ?? "legacyUnhide,immediate")
+            .split(separator: ",").map(String.init)
+        let targetApp = defaults.string(forKey: "raiseSelfTestTarget") ?? "TextEdit"
+        let manager = windowManager
+        Task { @MainActor in
+            var lines = ["trusted \(AXIsProcessTrusted()), target \(targetApp)"]
+            func pause(_ ms: Int) async { try? await Task.sleep(for: .milliseconds(ms)) }
+            func targetWindows() -> [WindowInfo] { manager.listWindows().filter { $0.ownerName == targetApp } }
+
+            // Results are meaningless on a locked screen (windows can't be
+            // looked up), and the test mustn't move windows under someone
+            // who's using the Mac.
+            func screenLocked() -> Bool {
+                ((CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool) ?? false
+            }
+            func secondsSinceInput() -> Double {
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+            }
+            if screenLocked() {
+                lines.append("aborted: screen is locked")
+                Self.finishSelfTest(lines, output: output); return
+            }
+            let initial = targetWindows()
+            guard initial.count >= 2 else {
+                lines.append("need 2+ \(targetApp) windows, found \(initial.count)")
+                Self.finishSelfTest(lines, output: output); return
+            }
+            // The cover: a separate helper app (scripts/raise-cover) over the
+            // union of the target's windows plus a margin. It's the active
+            // app at each switch, as the app being switched away from is,
+            // while this app stays inactive like the real switcher.
+            let union = initial.dropFirst().reduce(initial[0].bounds) { $0.union($1.bounds) }.insetBy(dx: -40, dy: -40)
+            let helper = Process()
+            helper.executableURL = URL(fileURLWithPath: defaults.string(forKey: "raiseSelfTestCover") ?? "")
+            helper.arguments = [union.minX, union.minY, union.width, union.height].map { "\(Int($0))" }
+            do { try helper.run() } catch {
+                lines.append("couldn't launch cover helper: \(error)")
+                Self.finishSelfTest(lines, output: output); return
+            }
+            await pause(1500)
+            let coverPID = helper.processIdentifier
+            func coverWindowID() -> CGWindowID? { WindowManager.stackingOrderForSelfTest().first { $0.pid == coverPID }?.id }
+            @MainActor func finish() {
+                DistributedNotificationCenter.default().postNotificationName(.init("dev.seanking.Tabby.selftest.cover.quit"), object: nil, deliverImmediately: true)
+                helper.terminate()
+                Self.finishSelfTest(lines, output: output)
+            }
+
+            for name in strategies {
+                var bad = 0, front = 0, ran = 0
+                for trial in 1...trials {
+                    if screenLocked() || (!name.hasPrefix("keys") && secondsSinceInput() < 3) {
+                        lines.append("aborted at \(name) #\(trial): \(screenLocked() ? "screen locked" : "user activity")")
+                        finish(); return
+                    }
+                    defaults.set("immediate", forKey: SettingsKey.debugRaiseStrategy)
+                    DistributedNotificationCenter.default().postNotificationName(.init("dev.seanking.Tabby.selftest.cover"), object: nil, deliverImmediately: true)
+                    await pause(150)
+                    if let coverID = coverWindowID() { _ = SkyLight.bringToFront(pid: coverPID, windowID: coverID) }
+                    await pause(700)
+                    let windows = targetWindows()
+                    let order = WindowManager.stackingOrderForSelfTest()
+                    guard let coverID = coverWindowID(), windows.count >= 2, let pid = windows.first?.pid,
+                          WindowManager.windowsAbove(coverID, in: order, pid: pid, except: 0) == 0,
+                          order.first?.id == coverID else {
+                        lines.append("\(name) #\(trial): setup failed (cover not in front of every \(targetApp) window)"); continue
+                    }
+                    defaults.set(name, forKey: SettingsKey.debugRaiseStrategy)
+                    // "keys…" modes press ⌘Tab for real (handled by whichever
+                    // Tabby is running), which quick-switches to the frontmost
+                    // target window; the others raise the back one directly.
+                    let viaKeys = name.hasPrefix("keys")
+                    let target = viaKeys ? windows[0] : windows[windows.count - 1]
+                    func shapeNow() -> String {
+                        WindowManager.stackingOrderForSelfTest().prefix(6).map { $0.id == coverID ? "C" : $0.id == target.id ? "t" : $0.pid == pid ? "o" : "x" }.joined()
+                    }
+                    let shapeBefore = shapeNow()
+                    if viaKeys {
+                        await Self.pressCommandTab(holdMS: name == "keysHold" ? 900 : 40)
+                    } else {
+                        manager.activate(target)
+                    }
+                    var samples: [String] = []
+                    var elapsed = 0
+                    var after = 0
+                    for ms in [50, 150, 300, 600, 900] {
+                        await pause(ms - elapsed); elapsed = ms
+                        after = WindowManager.windowsAbove(coverID, in: WindowManager.stackingOrderForSelfTest(), pid: pid, except: target.id)
+                        samples.append("\(ms)ms:\(after)")
+                    }
+                    let finalOrder = WindowManager.stackingOrderForSelfTest()
+                    let isFront = finalOrder.first?.id == target.id
+                    let shape = finalOrder.prefix(6).map { $0.id == coverID ? "C" : $0.id == target.id ? "t" : $0.pid == pid ? "o" : "x" }.joined()
+                    ran += 1
+                    if after > 0 { bad += 1 }
+                    if isFront { front += 1 }
+                    lines.append("\(name) #\(trial): target front \(isFront), other \(targetApp) windows above cover \(after) of \(windows.count - 1) [\(samples.joined(separator: " "))] \(shapeBefore)→\(shape)")
+                }
+                lines.append("== \(name): \(ran) trials, target in front \(front), extra windows pulled forward \(bad)")
+            }
+            finish()
+        }
+    }
+
+    fileprivate static func finishSelfTest(_ lines: [String], output: String) {
+        UserDefaults.standard.removeObject(forKey: SettingsKey.debugRaiseStrategy)
+        try? (lines.joined(separator: "\n") + "\n").write(toFile: output, atomically: true, encoding: .utf8)
+        NSApp.terminate(nil)
+    }
+
+    /// Posts ⌘-down, Tab down/up, then ⌘-up after `holdMS`, at the HID level,
+    /// as a real key press would arrive.
+    fileprivate static func pressCommandTab(holdMS: Int) async {
+        let source = CGEventSource(stateID: .hidSystemState)
+        func post(_ key: CGKeyCode, down: Bool, command: Bool) {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down)
+            if key == 55 { event?.type = .flagsChanged }
+            event?.flags = command ? .maskCommand : []
+            event?.post(tap: .cghidEventTap)
+        }
+        post(55, down: true, command: true)
+        try? await Task.sleep(for: .milliseconds(30))
+        post(48, down: true, command: true)
+        try? await Task.sleep(for: .milliseconds(30))
+        post(48, down: false, command: true)
+        try? await Task.sleep(for: .milliseconds(holdMS))
+        post(55, down: false, command: false)
+    }
+}
+#endif
